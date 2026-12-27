@@ -58,6 +58,8 @@ mod effects;
 pub use effects::{VoiceEffects, set_voice_effects};
 pub use limiter::{set_volume_limit, volume_limit};
 mod presentation;
+#[cfg(target_os = "macos")]
+pub mod probe;
 mod regions;
 mod screen;
 mod sent_clock;
