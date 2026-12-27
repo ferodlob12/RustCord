@@ -29,7 +29,8 @@ jobs:
         run: bash .github/mac-share/try.sh 2>&1 | tee out-try.txt
       - name: Unit tests
         continue-on-error: true
-        run: cargo test --locked -p voice --lib -- screen:: --nocapture 2>&1 | tee out-tests.txt | tail -120
+        run: |
+          cargo test --locked -p voice --lib -- screen:: --nocapture 2>&1 | tee out-tests.txt | tail -120
       - name: Libraries it needs
         if: always()
         run: otool -L target/debug/examples/mac_share
