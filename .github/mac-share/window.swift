@@ -34,7 +34,7 @@ if args.count > 3 {
 }
 if args.count > 4 {
   Timer.scheduledTimer(withTimeInterval: 7, repeats: false) { _ in print("window: minimised now"); fflush(stdout); win.miniaturize(nil) }
-  Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { _ in print("window: back now"); fflush(stdout); win.deminiaturize(nil) }
+  Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { _ in print("window: back now"); fflush(stdout); win.deminiaturize(nil) }
 }
 let screen = NSScreen.main!.frame
 print("window: screen \(screen.width)x\(screen.height) scale \(NSScreen.main!.backingScaleFactor), centre \(win.frame.midX) \(screen.height - win.frame.midY)")

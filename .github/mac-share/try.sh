@@ -66,7 +66,7 @@ hide
 
 say "A window that is minimised and comes back"
 show 0 0 sound minimise
-within 60 "$BIN" window "RustCord test" 16 "$OUT/minimised"
+within 60 "$BIN" window "RustCord test" 26 "$OUT/minimised"
 hide
 
 pick() { # NAME X Y
@@ -86,9 +86,10 @@ show 0 0 sound
 C=$(sed -n 's/.*centre //p' "$OUT/window.txt")
 pick pick-window $C
 say "Apple's chooser: the whole screen"
-pick pick-screen 1824 30
+W=$(sed -n 's/.*screen \([0-9]*\)\..*/\1/p' "$OUT/window.txt" | head -1); W=${W:-1920}
+pick pick-screen $((W - 96)) 30
 say "Apple's chooser: cancelled"
-pick pick-cancel 1687 30
+pick pick-cancel $((W - 233)) 30
 hide
 
 say "Who may record the screen"

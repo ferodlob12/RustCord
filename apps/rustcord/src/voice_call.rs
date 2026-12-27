@@ -1136,6 +1136,11 @@ impl RustCord {
             }
             self.watch_pretend_stream();
         }
+        // Temporary: opens the Go Live window for the pictures on GitHub's Macs.
+        static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if crate::diagnostics::dev_var_os("RUSTCORD_PROBE_GOLIVE").is_some() && self.can_go_live() && !OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.open_share_picker();
+        }
         if let (Ok(kind), Some(channel), Some(me)) = (crate::diagnostics::dev_var("RUSTCORD_DEV_CALL"), self.current_channel.filter(|_| self.current_guild.is_none()), self.store.me_id()) {
             if kind != "connected" && !self.calls.contains_key(&channel) && !self.dismissed_calls.contains(&channel) {
                 let other = self.store.channels.get(&channel).and_then(|c| c.recipients.first().map(|u| u.id));

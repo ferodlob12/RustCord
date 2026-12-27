@@ -71,7 +71,7 @@ pub fn share(source: &ScreenSource, quality: StreamQuality, audio: bool, seconds
                     bytes += frame.data.len();
                     largest = largest.max(frame.data.len());
                     let sent = video_sps::normalize(&frame.data)?;
-                    match decoder.decode(&sent) {
+                    match decoder.decode(&video_sps::in_order(&sent)) {
                         Ok(Some(picture)) => {
                             if begun.elapsed().as_secs() >= second as u64 {
                                 save_yuv(&format!("{out}-{second}.ppm"), &picture);
@@ -167,7 +167,7 @@ pub fn encode(out: &str) -> Result<(), String> {
             })?;
             let kinds: Vec<u8> = data.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3]).collect();
             let result = match video_sps::normalize(&data) {
-                Ok(sent) => match decoder.decode(&sent) {
+                Ok(sent) => match decoder.decode(&video_sps::in_order(&sent)) {
                     Ok(Some(picture)) => format!("picture {:?}", picture.dimensions()),
                     Ok(None) => "no picture".into(),
                     Err(e) => format!("{e}"),

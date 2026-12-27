@@ -6706,6 +6706,7 @@ impl eframe::App for RustCord {
         // typing as if it were in front (egui drops the text caret otherwise).
         if crate::diagnostics::dev_var_os("RUSTCORD_DEV_INPUT").is_some() {
             raw.focused = true;
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         dev_input(ctx, raw);
         crate::ui::scroll::note_input(ctx, raw);
