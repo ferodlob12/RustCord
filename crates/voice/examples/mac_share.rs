@@ -61,6 +61,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "encode" => probe::encode(arg(1)),
         "display" => {
             let sources = voice::screen_sources()?;
             let screen = sources.iter().find(|s| !s.is_window).ok_or("no display")?;

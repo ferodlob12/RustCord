@@ -136,3 +136,49 @@ pub fn share(source: &ScreenSource, quality: StreamQuality, audio: bool, seconds
     println!("{out}: stopped in {:?}", stopping.elapsed());
     Ok(())
 }
+
+/// Writes what Apple's encoders make of a moving picture, and tries this crate's software
+/// decoder on it.
+pub fn encode(out: &str) -> Result<(), String> {
+    use screen::{HardwareConfig as Config, hardware::Encoder};
+    let config = Config { width: 640, height: 360, fps: 30, bit_rate: 2_000_000, max_bytes: 2 * 1024 * 1024, keyframe_interval: 150 };
+    for hardware in [true, false] {
+        let mut encoder = match Encoder::open(config, hardware) {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                println!("hardware {hardware}: {e}");
+                continue;
+            }
+        };
+        let mut decoder = openh264::decoder::Decoder::new().map_err(|e| e.to_string())?;
+        let name = if hardware { "hardware" } else { "software" };
+        let mut file = std::fs::File::create(format!("{out}-{name}.h264")).map_err(|e| e.to_string())?;
+        let mut sizes = String::new();
+        for index in 0..40usize {
+            let force = index == 20;
+            let (data, keyframe) = encoder.encode_with(640 * 360 * 3 / 2, force, |picture| {
+                let (luma, chroma) = picture.split_at_mut(640 * 360);
+                for (at, y) in luma.iter_mut().enumerate() {
+                    let (x, row) = (at % 640, at / 640);
+                    *y = if x.abs_diff(index * 14) < 30 && row.abs_diff(180) < 50 { 235 } else { (40 + (x / 8 + row / 4) % 150) as u8 };
+                }
+                chroma.fill(128);
+                Ok(())
+            })?;
+            let kinds: Vec<u8> = data.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3]).collect();
+            let result = match video_sps::normalize(&data) {
+                Ok(sent) => match decoder.decode(&sent) {
+                    Ok(Some(picture)) => format!("picture {:?}", picture.dimensions()),
+                    Ok(None) => "no picture".into(),
+                    Err(e) => format!("{e}"),
+                },
+                Err(e) => e.into(),
+            };
+            println!("{name} {index}: {} bytes, keyframe {keyframe}, parts {kinds:x?}: {result}", data.len());
+            sizes += &format!("{} {keyframe}\n", data.len());
+            file.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(format!("{out}-{name}.txt"), sizes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

@@ -56,7 +56,7 @@ mod gstreamer;
 mod hardware;
 #[cfg(target_os = "macos")]
 #[path = "video_encode_macos.rs"]
-mod hardware;
+pub(crate) mod hardware;
 #[cfg(target_os = "macos")]
 #[path = "screen/kit_macos.rs"]
 mod kit;

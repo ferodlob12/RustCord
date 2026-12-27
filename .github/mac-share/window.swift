@@ -1,5 +1,5 @@
 import Cocoa
-// window TALL_AFTER CLOSE_AFTER [sound]: a window with four colours; 0 = never.
+// window TALL_AFTER CLOSE_AFTER [sound] [minimise]: a window with four colours; 0 = never.
 final class Colours: NSView {
   var step: CGFloat = 0
   override var isOpaque: Bool { true }
@@ -31,6 +31,10 @@ if args.count > 3 {
   sound = NSSound(contentsOfFile: "/System/Library/Sounds/Submarine.aiff", byReference: true)
   sound?.loops = true
   print("window: plays \(sound?.play() ?? false)")
+}
+if args.count > 4 {
+  Timer.scheduledTimer(withTimeInterval: 7, repeats: false) { _ in print("window: minimised now"); fflush(stdout); win.miniaturize(nil) }
+  Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { _ in print("window: back now"); fflush(stdout); win.deminiaturize(nil) }
 }
 let screen = NSScreen.main!.frame
 print("window: screen \(screen.width)x\(screen.height) scale \(NSScreen.main!.backingScaleFactor), centre \(win.frame.midX) \(screen.height - win.frame.midY)")

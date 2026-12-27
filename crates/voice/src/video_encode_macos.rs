@@ -104,7 +104,7 @@ impl Encoder {
 
     /// `hardware`: fail where the Mac has none (a virtual one), instead of using Apple's
     /// software encoder.
-    fn open(config: Config, hardware: bool) -> Result<Self, &'static str> {
+    pub(crate) fn open(config: Config, hardware: bool) -> Result<Self, &'static str> {
         let width = i32::try_from(config.width).map_err(|_| UNAVAILABLE)?;
         let height = i32::try_from(config.height).map_err(|_| UNAVAILABLE)?;
         let output = Arc::new(Mutex::new(Output {
