@@ -1,4 +1,4 @@
-# Temporary: tries screen sharing on GitHub's Macs. Never merged.
+# Temporary: tries Apple's video reader and notifications on GitHub's Macs. Never merged.
 name: macOS build
 on:
   workflow_dispatch:
@@ -12,37 +12,18 @@ jobs:
         runner: [macos-15-intel, macos-26-intel, macos-15]
     runs-on: ${{ matrix.runner }}
     continue-on-error: true
-    timeout-minutes: 100
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build
-        run: cargo build --locked -p voice --example mac_share
       - name: Try
         continue-on-error: true
-        run: bash .github/mac-share/try.sh 2>&1 | tee out-try.txt
-      - name: Unit tests
-        continue-on-error: true
-        run: |
-          cargo test --locked -p voice --lib -- screen:: --nocapture 2>&1 | tee out-tests.txt | tail -120
-      - name: Build RustCord
-        run: cargo build --locked -p rustcord
-      - name: Try RustCord's own window
-        continue-on-error: true
-        run: bash .github/mac-share/app.sh 2>&1 | tee out-app.txt
-      - name: Libraries it needs
-        if: always()
-        run: otool -L target/debug/examples/mac_share target/debug/rustcord
+        run: bash .github/mac-video/try.sh 2>&1 | tee out-video.txt
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: out-${{ matrix.runner }}
+          name: video-${{ matrix.runner }}
           path: |
             out/
             out-*.txt
