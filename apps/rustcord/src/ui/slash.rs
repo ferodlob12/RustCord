@@ -983,7 +983,7 @@ impl RustCord {
         }
         let edit = tail_resp.unwrap_or(area);
         // A GIF or sticker found by the command goes out (and it's over).
-        if let Some(done) = pick.done.take() {
+        if let Some(done) = pick.done.take().filter(|done| self.command_media_may_go(ch, done)) {
             let text = self.command_media_done(&d, done);
             return Some(CommandRow { edit, emoji_at: None, emoji_button: er, send: false, text });
         }
@@ -1655,7 +1655,7 @@ fn clip_pick(clip: crate::clipboard::Clip) -> Option<OptionPick> {
 
 /// The file for a file option, from the system's file dialog.
 fn choose_file() -> Option<OptionPick> {
-    file_pick(rfd::FileDialog::new().set_title(crate::i18n::tr("Upload a file")).pick_file()?)
+    file_pick(crate::file_dialog::new().set_title(crate::i18n::tr("Upload a file")).pick_file()?)
 }
 
 /// A file as a file option's pick: its path (read only when the command

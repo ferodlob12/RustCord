@@ -1867,7 +1867,7 @@ impl RustCord {
 
     /// Native file dialog (the composer's "+" button).
     pub fn pick_files(&mut self, channel: Id) {
-        if let Some(paths) = rfd::FileDialog::new().set_title(crate::i18n::tr("Upload a file")).pick_files() {
+        if let Some(paths) = crate::file_dialog::new().set_title(crate::i18n::tr("Upload a file")).pick_files() {
             self.add_upload_paths(channel, paths);
         }
     }
@@ -2434,7 +2434,7 @@ impl RustCord {
         self.close_expression();
         self.close_gif_picker();
         if !self.paste_gif(channel, &url) {
-            self.send_message(channel, url);
+            self.send_picked(channel, url);
         }
     }
 
