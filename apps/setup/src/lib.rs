@@ -37,7 +37,7 @@ pub const UNINSTALLER: &str = "rustcord-uninstall.exe";
 /// RustCord's home page (its repository), and what it is in one line (the
 /// repository's description): the website and comment that Installed apps
 /// and uninstaller tools show next to RustCord.
-pub const WEBSITE: &str = "https://github.com/VRonGitHub/RustCord";
+pub const WEBSITE: &str = "https://github.com/ferodlob12/RustCord";
 pub const DESCRIPTION: &str = "Lightweight native Discord client for Windows, Linux and macOS, written in Rust. No Electron, no browser engine.";
 /// RustCord's font for the installer's window (Hanken Grotesk, the files the
 /// app builds in from apps/rustcord/fonts/hanken-grotesk), packed next to the
@@ -312,19 +312,6 @@ pub fn remove_from_startup(dir: &Path) {
         // SAFETY: removes only RustCord's own value under the user's hive.
         unsafe {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(APP));
-        }
-    }
-}
-
-/// "Open Discord Links in RustCord": no `discord://` link starts the program
-/// that was in `dir` any more. (Discord's own app takes them back when it starts.)
-pub fn remove_from_links(dir: &Path) {
-    const KEY: &str = "Software\\Classes\\discord";
-    let program = text_value(&format!("{KEY}\\shell\\open\\command"), "").and_then(|c| started_program(&c));
-    if program.is_some_and(|exe| same_path(&exe, &dir.join(EXE))) {
-        // SAFETY: removes only the key RustCord wrote under the user's hive.
-        unsafe {
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(KEY));
         }
     }
 }
