@@ -16,6 +16,8 @@ const MAX_CHANNELS: usize = 8;
 pub(crate) struct Downmix {
     channels: usize,
     weights: [f32; MAX_CHANNELS],
+    target_weights: [f32; MAX_CHANNELS],
+    smooth: f32,
     /// The channel that was loudest in the last decided window, that phase is judged against.
     reference: usize,
     energy: [f32; MAX_CHANNELS],
@@ -28,9 +30,13 @@ impl Downmix {
         let channels = channels.clamp(1, MAX_CHANNELS);
         let mut weights = [0.0; MAX_CHANNELS];
         weights[..channels].fill(1.0 / channels as f32);
+        // ~10 ms exponential smoothing so channel weight changes never click (+6 dB step).
+        let smooth = if rate > 0 { 1.0 - (-1.0 / (rate as f32 * 0.01)).exp() } else { 1.0 };
         Self {
             channels,
             weights,
+            target_weights: weights,
+            smooth,
             reference: 0,
             energy: [0.0; MAX_CHANNELS],
             correlation: [0.0; MAX_CHANNELS],
@@ -47,7 +53,9 @@ impl Downmix {
         let reference = frame[self.reference];
         let mut mono = 0.0;
         for (channel, &value) in frame.iter().enumerate().take(self.channels) {
-            mono += value * self.weights[channel];
+            let w = self.weights[channel] + (self.target_weights[channel] - self.weights[channel]) * self.smooth;
+            self.weights[channel] = w;
+            mono += value * w;
             self.energy[channel] += value * value;
             self.correlation[channel] += value * reference;
         }
@@ -82,7 +90,7 @@ impl Downmix {
             }
             let count = used[..channels].iter().filter(|used| **used).count().max(1);
             for channel in 0..channels {
-                self.weights[channel] = if used[channel] { 1.0 / count as f32 } else { 0.0 };
+                self.target_weights[channel] = if used[channel] { 1.0 / count as f32 } else { 0.0 };
             }
             if used[loudest] {
                 self.reference = loudest;

@@ -405,6 +405,7 @@ pub(crate) struct Dave {
     pub pending_protocol: Option<u16>,
     pub ready: bool,
     pub resets: u8,
+    just_reset: bool,
     epochs: u16,
     identity: Arc<Identity>,
     pending_commit: Option<Vec<u8>>,
@@ -441,6 +442,7 @@ impl Dave {
             pending_protocol: None,
             ready: false,
             resets: 0,
+            just_reset: false,
             epochs: 0,
             identity,
             pending_commit: None,
@@ -612,6 +614,7 @@ impl Dave {
         if self.resets > 3 {
             return Err("DAVE recovery limit reached; rejoin the call");
         }
+        self.just_reset = true;
         self.reinitialize()
     }
     pub fn reinitialize(&mut self) -> Result<(), &'static str> {
@@ -807,6 +810,11 @@ impl Dave {
         let is_protocol = self.pending_protocol == Some(id);
         let is_mls = self.pending == Some(id);
         if !is_protocol && !is_mls {
+            // An opcode 22 already in flight when we reset (opcode 31) is stale and harmless.
+            if self.just_reset && self.pending.is_none() && self.pending_protocol.is_none() {
+                self.just_reset = false;
+                return Ok(());
+            }
             return Err("Unexpected DAVE encryption transition");
         }
         if is_protocol {
@@ -824,6 +832,8 @@ impl Dave {
         }
         self.validate_group()?;
         self.pending = None;
+        self.just_reset = false;
+        self.resets = 0;
         self.ready = true;
         Ok(())
     }

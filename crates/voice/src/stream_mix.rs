@@ -126,7 +126,7 @@ impl StreamMix {
             for (i, (out, sample)) in mixed.iter_mut().zip(frame.samples).enumerate() {
                 let gain = 1.0 - (from + step * (i + 1) as f32);
                 for (out, sample) in out.iter_mut().zip(sample) {
-                    *out = (*out + sample * gain).clamp(-1.0, 1.0);
+                    *out = crate::audio::soft_limit(*out + sample * gain);
                 }
             }
         }

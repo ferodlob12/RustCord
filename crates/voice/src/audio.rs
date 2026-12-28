@@ -67,6 +67,7 @@ pub(crate) struct Gate {
     played_revision: AtomicU64,
     input_failed_revision: AtomicU64,
     input_callbacks: AtomicU64,
+    output_callbacks: AtomicU64,
     revision: AtomicU64,
     acknowledged_revision: AtomicU64,
     /// Bumped when the microphone gate changes; only capture drops partial PCM.
@@ -90,6 +91,7 @@ impl Default for Gate {
             played_revision: AtomicU64::new(0),
             input_failed_revision: AtomicU64::new(0),
             input_callbacks: AtomicU64::new(0),
+            output_callbacks: AtomicU64::new(0),
             revision: AtomicU64::new(1),
             acknowledged_revision: AtomicU64::new(0),
             capture_generation: AtomicU64::new(0),
@@ -344,11 +346,36 @@ fn worker(
         {
             streams = None;
         }
-        if let Some((_, active)) = &streams
+        if let Some((_, active)) = &mut streams
             && Instant::now() >= next_default_check
         {
             next_default_check = Instant::now() + Duration::from_secs(1);
             if active.device_changed() {
+                // If we're on a fallback because the chosen speaker failed before, try opening
+                // the chosen speaker FIRST so a still-busy device never cuts the live fallback.
+                if let Some(wanted) = active.output_wanted.clone().filter(|w| active.output_id.as_deref() != Some(w.as_str())) {
+                    if let Some(device) = chosen_device(&active.host, &wanted, false) {
+                        match build_output(&device, gate, revision, skip) {
+                            Ok(speakers) if speakers.stream.play().is_ok() => {
+                                log::info!("voice audio: chosen speaker recovered; switching back");
+                                active._output_stream = speakers.stream;
+                                active.output = speakers.output;
+                                active.monitor = speakers.monitor;
+                                active.played = speakers.played;
+                                active.output_id = speakers.id;
+                                active.retry_chosen_after = None;
+                                active.retry_chosen_backoff = Duration::from_secs(5);
+                                gate.flush.store(true, Ordering::Release);
+                                continue;
+                            }
+                            _ => {
+                                active.retry_chosen_after = Some(Instant::now() + active.retry_chosen_backoff);
+                                active.retry_chosen_backoff = (active.retry_chosen_backoff * 2).min(Duration::from_secs(60));
+                                continue;
+                            }
+                        }
+                    }
+                }
                 log::info!("voice audio: the device to use changed; reopening audio devices");
                 skip = 0;
                 gate.revision.fetch_add(1, Ordering::AcqRel);
@@ -452,6 +479,16 @@ fn worker(
             continue;
         };
         settled |= gate.played_revision.load(Ordering::Acquire) == revision;
+        // Five seconds without speaker callbacks while un-deafened: reopen the speakers.
+        let out_cbs = gate.output_callbacks.load(Ordering::Acquire);
+        if out_cbs != active.output_callbacks {
+            active.output_callbacks = out_cbs;
+            active.output_activity = Instant::now();
+        } else if gate.playback() && active.output_activity.elapsed() >= Duration::from_secs(5) {
+            log::warn!("voice audio: speakers delivered no callbacks for 5 s; reopening");
+            gate.failed_revision.fetch_max(revision, Ordering::AcqRel);
+            continue;
+        }
         // Five seconds without microphone callbacks: reopen the microphone only.
         let callbacks = gate.input_callbacks.load(Ordering::Acquire);
         if callbacks != active.input_callbacks {
@@ -607,6 +644,8 @@ struct Streams {
     send_gate: crate::activity::InputGate,
     input_callbacks: u64,
     input_activity: Instant,
+    output_callbacks: u64,
+    output_activity: Instant,
     input_stream: Option<cpal::Stream>,
     _output_stream: cpal::Stream,
     input: rtrb::Consumer<Frame>,
@@ -625,6 +664,7 @@ struct Streams {
     input_error: Option<&'static str>,
     /// Cooldown before retrying a chosen speaker that momentarily failed to open.
     retry_chosen_after: Option<Instant>,
+    retry_chosen_backoff: Duration,
 }
 impl Streams {
     /// `skip`: how many of the speakers' formats to try last (see `build_output`).
@@ -679,6 +719,8 @@ impl Streams {
             send_gate: crate::activity::InputGate::default(),
             input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
             input_activity: Instant::now(),
+            output_callbacks: gate.output_callbacks.load(Ordering::Acquire),
+            output_activity: Instant::now(),
             input_stream,
             _output_stream: speakers.stream,
             input: input_read,
@@ -691,6 +733,7 @@ impl Streams {
             input_wanted,
             input_error,
             retry_chosen_after,
+            retry_chosen_backoff: Duration::from_secs(5),
         })
     }
     /// True once a microphone is open again.
@@ -887,10 +930,11 @@ fn open_input_stream(
     revision: u64,
 ) -> Result<(cpal::Stream, rtrb::Consumer<Frame>, Option<String>), &'static str> {
     if let Some(device) = wanted.as_deref().and_then(|id| chosen_device(host, id, true)) {
-        match open_input_on(&device, gate, revision) {
-            Ok(opened) => return Ok(opened),
-            Err(_) => *wanted = None,
+        if let Ok(opened) = open_input_on(&device, gate, revision) {
+            return Ok(opened);
         }
+        // Keep `wanted` so a transient open failure (e.g. Bluetooth HFP negotiating)
+        // does not permanently stick the call on the fallback microphone.
     }
     let input = host
         .default_input_device()
@@ -1108,6 +1152,7 @@ where
             move |data: &mut [T], _| {
                 crate::timer::Realtime::for_this_thread("speaker");
                 gate.played_revision.store(revision, Ordering::Release);
+                gate.output_callbacks.fetch_add(1, Ordering::Release);
                 output.asked(data.len() / channels, Instant::now());
                 output.render(data, channels, &gate);
             },
@@ -1138,6 +1183,19 @@ where
             }
             _ => "Could not open speaker device: audio driver failed; check system sound settings",
         })
+}
+/// Smooth C1 soft limiter: linear up to 0.85 (-1.4 dBFS), tanh knee into [-1, 1].
+pub(crate) fn soft_limit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= 0.85 {
+        sample
+    } else {
+        let shaped = 0.85 + 0.15 * ((abs - 0.85) / 0.15).tanh();
+        shaped.copysign(sample).clamp(-1.0, 1.0)
+    }
 }
 /// Finite samples clipped to [-1, 1]; invalid PCM becomes silence.
 pub(crate) fn sanitize(sample: f32) -> f32 {
@@ -1264,9 +1322,7 @@ struct Playback {
     played: rtrb::Producer<Frame>,
     played_frame: Frame,
     played_index: usize,
-    previous: [f32; 2],
-    next: [f32; 2],
-    phase: f64,
+    resampler: Option<PlaybackResampler>,
     step: f64,
     /// Speech is playing (the queue has not run dry since it started).
     playing: bool,
@@ -1348,9 +1404,7 @@ impl Playback {
             played: rtrb::RingBuffer::new(1).0,
             played_frame: [0.0; 960],
             played_index: 0,
-            previous: [0.0; 2],
-            next: [0.0; 2],
-            phase: 1.0,
+            resampler: PlaybackResampler::new(rate),
             step: 48_000.0 / f64::from(rate),
             playing: false,
             asked_at: None,
@@ -1378,9 +1432,9 @@ impl Playback {
         self.played_index = 0;
         self.frame.fill([0.0; 2]);
         self.index = 960;
-        self.previous = [0.0; 2];
-        self.next = [0.0; 2];
-        self.phase = 1.0;
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
+        }
     }
     /// The next 20 ms to play. An empty queue plays silence; speech then (re)starts with
     /// a cushion of at least two frames, and a queue left long by a catch-up is shortened
@@ -1432,7 +1486,7 @@ impl Playback {
             self.monitor_index = 0;
         }
         let own = self.monitor_frame[self.monitor_index];
-        let value = self.frame[self.index].map(|sample| sanitize(sample + own));
+        let value = self.frame[self.index].map(|sample| soft_limit(sample + own));
         self.index += 1;
         self.monitor_index += 1;
         self.played_frame[self.played_index] = (value[0] + value[1]) / 2.0;
@@ -1445,15 +1499,173 @@ impl Playback {
         value
     }
     fn sample(&mut self) -> [f32; 2] {
-        while self.phase >= 1.0 {
-            self.previous = self.next;
-            self.next = self.pull();
-            self.phase -= 1.0;
+        if self.resampler.is_none() {
+            return self.pull();
         }
-        let phase = self.phase as f32;
-        let value = std::array::from_fn(|side| self.previous[side] + (self.next[side] - self.previous[side]) * phase);
-        self.phase += self.step;
-        value
+        let mut resampler = self.resampler.take().unwrap();
+        let out = resampler.next_sample(|| self.pull());
+        self.resampler = Some(resampler);
+        out
+    }
+}
+
+#[cfg(test)]
+mod playback_resampler_tests {
+    use super::PlaybackResampler;
+
+    fn rms(samples: &[[f32; 2]]) -> f32 {
+        let sum: f32 = samples.iter().map(|s| s[0] * s[0]).sum();
+        (sum / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn suppresses_12khz_aliasing_at_16khz_and_preserves_1khz_across_rates() {
+        // 12 kHz tone at 48 kHz resampled down to 16 kHz (Bluetooth HFP): must attenuate >40 dB.
+        let mut r = PlaybackResampler::new(16_000).unwrap();
+        let mut idx = 0usize;
+        let out: Vec<[f32; 2]> = (0..640)
+            .map(|_| {
+                r.next_sample(|| {
+                    let s = (2.0 * std::f32::consts::PI * 12_000.0 * idx as f32 / 48_000.0).sin();
+                    idx += 1;
+                    [s, s]
+                })
+            })
+            .collect();
+        let input_rms = std::f32::consts::FRAC_1_SQRT_2;
+        let atten_db = 20.0 * (rms(&out[160..]) / input_rms).max(1e-6).log10();
+        assert!(atten_db < -40.0, "expected >40 dB attenuation, got {atten_db:.1} dB");
+
+        // 1 kHz tone preserved across 44.1 kHz and 96 kHz.
+        for rate in [44_100u32, 96_000] {
+            let mut r = PlaybackResampler::new(rate).unwrap();
+            let mut idx = 0usize;
+            let out: Vec<[f32; 2]> = (0..2048)
+                .map(|_| {
+                    r.next_sample(|| {
+                        let s = (2.0 * std::f32::consts::PI * 1_000.0 * idx as f32 / 48_000.0).sin();
+                        idx += 1;
+                        [s, s]
+                    })
+                })
+                .collect();
+            let ratio = rms(&out[256..]) / input_rms;
+            assert!((ratio - 1.0).abs() < 0.05, "rate {rate}: rms ratio {ratio:.3}");
+        }
+        assert!(PlaybackResampler::new(48_000).is_none());
+    }
+}
+
+/// Preallocated stereo polyphase Kaiser-windowed sinc resampler from 48 kHz to the
+/// speaker's native rate (no allocations or locks on the real-time callback).
+struct PlaybackResampler {
+    filters: Box<[f32]>,
+    taps: usize,
+    phases: usize,
+    history: Box<[[f32; 2]]>,
+    write: usize,
+    primed: bool,
+    position: u64,
+    step: u64,
+    denominator: u64,
+}
+impl PlaybackResampler {
+    const ZEROS: usize = 16;
+    const MAX_PHASES: usize = 1024;
+    const CUTOFF: f64 = 0.9;
+    const KAISER_BETA: f64 = 5.65;
+
+    fn new(rate: u32) -> Option<Self> {
+        if rate == 48_000 || rate == 0 {
+            return None;
+        }
+        let gcd = |mut a: u64, mut b: u64| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        let divisor = gcd(48_000, u64::from(rate));
+        let (step, denominator) = (48_000 / divisor, u64::from(rate) / divisor);
+        let phases = (denominator as usize).min(Self::MAX_PHASES);
+        let scale = (f64::from(rate) / 48_000.0).min(1.0);
+        let half = (Self::ZEROS as f64 / scale).ceil() as usize;
+        let taps = 2 * half;
+        let bessel = |x: f64| {
+            let (mut sum, mut term, mut k) = (1.0f64, 1.0f64, 1.0f64);
+            while term > 1e-12 * sum {
+                term *= (x / (2.0 * k)).powi(2);
+                sum += term;
+                k += 1.0;
+            }
+            sum
+        };
+        let i0_beta = bessel(Self::KAISER_BETA);
+        let kernel = |z: f64| {
+            if z >= Self::ZEROS as f64 {
+                return 0.0;
+            }
+            let u = std::f64::consts::PI * Self::CUTOFF * z;
+            let sinc = if u == 0.0 { 1.0 } else { u.sin() / u };
+            let edge = z / Self::ZEROS as f64;
+            sinc * bessel(Self::KAISER_BETA * (1.0 - edge * edge).sqrt()) / i0_beta
+        };
+        let mut filters = Vec::with_capacity(phases * taps);
+        let mut filter = vec![0.0f64; taps];
+        for phase in 0..phases {
+            let centre = (half - 1) as f64 + phase as f64 / phases as f64;
+            for (tap, h) in filter.iter_mut().enumerate() {
+                *h = kernel((tap as f64 - centre).abs() * scale);
+            }
+            let sum: f64 = filter.iter().sum();
+            filters.extend(filter.iter().map(|h| (h / sum) as f32));
+        }
+        Some(Self {
+            filters: filters.into_boxed_slice(),
+            taps,
+            phases,
+            history: vec![[0.0; 2]; 2 * taps].into_boxed_slice(),
+            write: 0,
+            primed: false,
+            position: 0,
+            step,
+            denominator,
+        })
+    }
+    fn reset(&mut self) {
+        self.primed = false;
+        self.write = 0;
+        self.position = 0;
+        self.history.fill([0.0; 2]);
+    }
+    fn next_sample(&mut self, mut pull: impl FnMut() -> [f32; 2]) -> [f32; 2] {
+        if !self.primed {
+            for _ in 0..self.taps {
+                let s = pull();
+                self.history[self.write] = s;
+                self.history[self.write + self.taps] = s;
+                self.write = (self.write + 1) % self.taps;
+            }
+            self.primed = true;
+        }
+        let phase = ((self.position * self.phases as u64) / self.denominator) as usize;
+        let coeffs = &self.filters[phase * self.taps..(phase + 1) * self.taps];
+        let window = &self.history[self.write..self.write + self.taps];
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for (s, &h) in window.iter().zip(coeffs) {
+            left += s[0] * h;
+            right += s[1] * h;
+        }
+        self.position += self.step;
+        while self.position >= self.denominator {
+            self.position -= self.denominator;
+            let s = pull();
+            self.history[self.write] = s;
+            self.history[self.write + self.taps] = s;
+            self.write = (self.write + 1) % self.taps;
+        }
+        [left, right]
     }
 }
 
@@ -1635,7 +1847,7 @@ mod tests {
         playback_send.push(both(&[0.25; 960])).unwrap();
         playback_send.push(both(&[0.25; 960])).unwrap();
         playback.render(&mut rendered, 1, &audio.gate);
-        assert_eq!(rendered, [0.0, 0.25]);
+        assert_eq!(rendered, [0.25, 0.25]);
         capture.process(&[0.25_f32; 961], 1, &audio.gate);
         assert_eq!(captured.pop().unwrap(), [0.25; 960]);
 
@@ -1700,8 +1912,7 @@ mod tests {
         let mut playback = Playback::new(48_000, receive);
         let mut rendered = [0i16; 12];
         playback.render(&mut rendered, 6, &gate);
-        assert_eq!(&rendered[..6], &[0; 6]);
-        assert!(rendered[6..].iter().all(|s| (*s - i16::MAX / 2).abs() <= 1));
+        assert!(rendered.iter().all(|s| (*s - i16::MAX / 2).abs() <= 1));
     }
 
     #[test]
@@ -1837,8 +2048,8 @@ mod tests {
             playback.render(&mut data, channels, &gate);
             playback.render(&mut data, channels, &gate);
             let last = data.chunks_exact(channels).next_back().unwrap();
-            assert_eq!(last.iter().filter(|&&sample| sample == 0.5).count(), speakers, "{channels} channels");
-            assert!(last[speakers..].iter().all(|&sample| sample == 0.0));
+            assert_eq!(last.iter().filter(|&&sample| (sample - 0.5).abs() < 1e-4).count(), speakers, "{channels} channels");
+            assert!(last[speakers..].iter().all(|&sample| sample.abs() < 1e-4));
         }
     }
 

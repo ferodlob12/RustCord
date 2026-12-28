@@ -76,13 +76,16 @@ const TRAILING_SILENCE_FRAMES: u8 = 5;
 /// automatically is wrong.
 pub(crate) const DISCONNECTED_BY_DISCORD: &str = "Discord disconnected this device from the call";
 
+/// Maximum number of per-user playback volume overrides kept per call.
+pub(crate) const MAX_USER_VOLUMES: usize = 1024;
+
 /// Live controls read by the media loop every 20 ms tick.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Controls {
     pub muted: bool,
     pub deafened: bool,
-    /// Playback percentages (0..=200) per user; zero user IDs are unused slots.
-    pub user_volumes: [(u64, u16); 64],
+    /// Playback percentages (0..=200) per user; omitted users play at 100%.
+    pub user_volumes: std::collections::HashMap<u64, u16>,
     /// Outgoing Opus bitrate (bit/s): the voice channel's.
     pub bitrate: i32,
 }
@@ -91,7 +94,7 @@ impl Default for Controls {
         Self {
             muted: false,
             deafened: false,
-            user_volumes: [(0, 100); 64],
+            user_volumes: std::collections::HashMap::new(),
             bitrate: OPUS_BITRATE,
         }
     }
@@ -422,8 +425,7 @@ fn websocket_config(stage: bool) -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit))
-        .write_buffer_size(0)
-        .max_write_buffer_size(MAX_SIGNAL * 2)
+        .max_write_buffer_size((MAX_SIGNAL * 2).max(256 * 1024))
 }
 /// TLS with normal certificate validation against the Mozilla roots and an explicit ring
 /// provider, so the connection never depends on a process-wide rustls default (none is
@@ -487,10 +489,55 @@ async fn connect(
     Err(outcome)
 }
 pub(crate) async fn send(ws: &mut Socket, message: Message) -> Result<(), &'static str> {
+    send_sink(ws, message).await
+}
+
+async fn send_sink<S: futures_util::Sink<Message> + Unpin>(
+    ws: &mut S,
+    message: Message,
+) -> Result<(), &'static str> {
     timeout(Duration::from_secs(5), ws.send(message))
         .await
         .map_err(|_| "Voice signaling write timed out")?
         .map_err(|_| "Voice signaling disconnected")
+}
+
+/// Dedicated writer task so slow TCP writes never stall the 20 ms media loop,
+/// and write failures trigger a clean Resume instead of aborting the call.
+struct WsWriter {
+    tx: tokio::sync::mpsc::Sender<Message>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl WsWriter {
+    fn spawn(mut sink: futures_util::stream::SplitSink<Socket, Message>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = failed.clone();
+        let task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if send_sink(&mut sink, msg).await.is_err() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        });
+        Self { tx, failed, task }
+    }
+    fn try_send(&self, msg: Message) -> bool {
+        !self.failed.load(std::sync::atomic::Ordering::Acquire) && self.tx.try_send(msg).is_ok()
+    }
+    fn try_json(&self, value: Value) -> bool {
+        self.try_send(Message::Text(value.to_string().into()))
+    }
+    fn has_failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire) || self.task.is_finished()
+    }
+}
+impl Drop for WsWriter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 /// Media sink wants (op 15) as Discord web sends them: every source at
 /// `any` quality, but the cameras hidden on this screen ("Disable Video") at
@@ -747,6 +794,8 @@ fn opus_encoder() -> Result<Encoder, &'static str> {
     encoder
         .set_dtx(false)
         .map_err(|_| "Opus DTX configuration failed")?;
+    let _ = encoder.set_inband_fec(true);
+    let _ = encoder.set_packet_loss_perc(10);
     Ok(encoder)
 }
 
@@ -794,7 +843,22 @@ fn receive_audio(
     if !dave.ready || !dave.contains(user) || deafened {
         return None;
     }
-    let opus = dave.decrypt(user, davey::MediaType::AUDIO, &rtp.payload)?;
+    let Some(opus) = dave.decrypt(user, davey::MediaType::AUDIO, &rtp.payload) else {
+        crate::health::count(&crate::health::DAVE_DECRYPT_FAILED);
+        static LAST_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let prev = LAST_WARN.load(std::sync::atomic::Ordering::Relaxed);
+        if now_s >= prev + 5
+            && LAST_WARN
+                .compare_exchange(prev, now_s, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                .is_ok()
+        {
+            log::warn!("voice: DAVE audio decrypt failed for user {user} (ssrc {})", rtp.ssrc);
+        }
+        return None;
+    };
     crate::health::count(&crate::health::PACKETS);
     mixer.push(rtp.ssrc, rtp.sequence, opus);
     None
@@ -863,7 +927,7 @@ pub(crate) async fn run(
     let mut mixer = crate::mixer::Mixer::default();
     let tls = tls_connector()?;
     emit(Status::Connecting);
-    let mut ws = connect(
+    let ws = connect(
         &url,
         &tls,
         credentials.stage,
@@ -871,8 +935,13 @@ pub(crate) async fn run(
         "Voice connection timed out",
     )
     .await?;
+    let (ws_sink, mut ws_rx) = ws.split();
+    let mut ws_tx = WsWriter::spawn(ws_sink);
     // Only voice-scoped credentials go to this validated endpoint; no account Authorization header.
-    json_send(&mut ws, identify(&credentials)).await?;
+    if !ws_tx.try_json(identify(&credentials)) {
+        return Err("Voice signaling disconnected");
+    }
+    let mut control_snap = controls.borrow_and_update().clone();
     let mut dave = Dave::with_identity(credentials.user, None, credentials.channel, identity)?.for_stage(credentials.stage);
     let mut encryption: Option<Encryption> = None;
     // The roster message normally follows the session key within milliseconds; only after
@@ -951,7 +1020,7 @@ pub(crate) async fn run(
             heartbeat_ms = None;
             awaiting_ack = None;
             missed_acks = 0;
-            ws = connect(
+            let ws = connect(
                 &url,
                 &tls,
                 credentials.stage,
@@ -959,7 +1028,13 @@ pub(crate) async fn run(
                 "Voice resume timed out; rejoin the call",
             )
             .await?;
-            json_send(&mut ws, resume(&credentials, seq_ack)).await?;
+            let (ws_sink, new_rx) = ws.split();
+            ws_rx = new_rx;
+            ws_tx = WsWriter::spawn(ws_sink);
+            if !ws_tx.try_json(resume(&credentials, seq_ack)) {
+                reconnect = Some("Voice signaling write timed out");
+                continue;
+            }
         }
         // The rest of a picture encrypted before an encryption change is never sent.
         if !video_announced || !dave.can_send() {
@@ -1051,9 +1126,17 @@ pub(crate) async fn run(
                 if changed.is_err() {
                     return Ok(());
                 }
+                control_snap = controls.borrow_and_update().clone();
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                if ws_tx.has_failed() {
+                    reconnect = Some("Voice signaling disconnected");
+                    continue;
+                }
+                if controls.has_changed().unwrap_or(false) {
+                    control_snap = controls.borrow_and_update().clone();
+                }
                 // Everything that already arrived joins the reorder windows before this
                 // tick mixes: after a late wake-up the order of ticks and packets would
                 // otherwise be a coin toss, and a tick that runs first conceals speech
@@ -1114,7 +1197,10 @@ pub(crate) async fn run(
                         }
                     }
                     heartbeat_nonce = heartbeat_nonce.wrapping_add(1);
-                    json_send(&mut ws, heartbeat(heartbeat_nonce, seq_ack)).await?;
+                    if !ws_tx.try_json(heartbeat(heartbeat_nonce, seq_ack)) {
+                        reconnect = Some("Voice signaling queue backed up");
+                        continue;
+                    }
                     awaiting_ack = Some(heartbeat_nonce);
                     heartbeat_sent = now;
                     heartbeat_at = now + Duration::from_millis(interval);
@@ -1195,7 +1281,10 @@ pub(crate) async fn run(
                     }
                     // The server forwards video only to those who keep asking for it.
                     if now >= next_sink_wants {
-                        send(&mut ws, Message::Text(sink_wants(&unwanted).into())).await?;
+                        if !ws_tx.try_send(Message::Text(sink_wants(&unwanted).into())) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
                         next_sink_wants = now + Duration::from_secs(5);
                     }
                     if now >= next_receive_report {
@@ -1234,7 +1323,10 @@ pub(crate) async fn run(
                     sent_video.restarted();
                     if video_announced {
                         video_announced = false;
-                        json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await?;
+                        if !ws_tx.try_json(json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
                     }
                 }
                 let video_secure = enabled && video_ssrc != 0 && dave.can_send();
@@ -1245,7 +1337,10 @@ pub(crate) async fn run(
                     if video_secure && !video_announced {
                         invalidate_camera(source);
                         let streams = json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":source.settings.bit_rate(),"max_framerate":source.settings.fps,"max_resolution":{"type":"fixed","width":source.settings.width,"height":source.settings.height}}]);
-                        json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await?;
+                        if !ws_tx.try_json(json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
                         awaiting_keyframe = true;
                         source.keyframe.store(true, Atomic::Release);
                         source.ready.store(true, Atomic::Release);
@@ -1257,7 +1352,7 @@ pub(crate) async fn run(
                         invalidate_camera(source);
                     }
                 }
-                let control = *controls.borrow();
+                let control = &control_snap;
                 if control.bitrate != encoder_bitrate {
                     encoder_bitrate = control.bitrate;
                     encoder.set_bitrate(Bitrate::Bits(encoder_bitrate)).map_err(|_| "Opus bitrate configuration failed")?;
@@ -1304,11 +1399,15 @@ pub(crate) async fn run(
                 } else {
                     0
                 };
-                let active = enabled && !control.muted && !control.deafened && !ptm && latest.is_some();
+                let audio_send_ok = enabled && dave.can_send();
+                let active = audio_send_ok && !control.muted && !control.deafened && !ptm && latest.is_some();
                 if active {
                     let want_priority = crate::settings::priority_speaker();
                     if !speaking_now || speaking_priority != want_priority {
-                        json_send(&mut ws, speaking(true, want_priority, ssrc)).await?;
+                        if !ws_tx.try_json(speaking(true, want_priority, ssrc)) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
                         speaking_now = true;
                         speaking_priority = want_priority;
                     }
@@ -1316,11 +1415,11 @@ pub(crate) async fn run(
                 if !active && speaking_now && silence == 0 {
                     silence = TRAILING_SILENCE_FRAMES;
                 }
-                if enabled && (active || silence > 0) {
+                if audio_send_ok && (active || silence > 0) {
                     let data = match latest {
                         Some(frame) if active => {
                             for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
-                                let sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+                                let sample = if sample.is_finite() { sample.clamp(-4.0, 4.0) } else { 0.0 };
                                 pair[0] = sample;
                                 pair[1] = sample;
                             }
@@ -1344,7 +1443,10 @@ pub(crate) async fn run(
                     }
                     sequence = sequence.wrapping_add(1);
                     if !active && silence == 0 {
-                        json_send(&mut ws, speaking(false, false, ssrc)).await?;
+                        if !ws_tx.try_json(speaking(false, false, ssrc)) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
                         speaking_now = false;
                         speaking_priority = false;
                     }
@@ -1415,7 +1517,10 @@ pub(crate) async fn run(
                     let Ok((address, port)) = discovery(&packet[..length], ssrc) else {
                         continue;
                     };
-                    json_send(&mut ws, select_protocol(address, port)).await?;
+                    if !ws_tx.try_json(select_protocol(address, port)) {
+                        reconnect = Some("Voice signaling queue backed up");
+                        continue;
+                    }
                     path.external = Some((address, port));
                     discovering = false;
                     continue;
@@ -1439,7 +1544,7 @@ pub(crate) async fn run(
                     receive_camera(rtp, &mut receivers, &mut dave, &mut decoders, &mut receive_reports);
                 }
             }
-            event = ws.next() => {
+            event = ws_rx.next() => {
                 let event = match event {
                     // A server crash (4015), a non-voice close code or a closure without a
                     // code preserves the voice session. Voice close codes remain terminal.
@@ -1559,18 +1664,26 @@ pub(crate) async fn run(
                                 encryption = Some(Encryption::new(&key));
                                 secured_at = Some(Instant::now());
                                 // Register the audio SSRC without sending media.
-                                json_send(&mut ws, speaking(false, false, ssrc)).await?;
-                                if !dave.transport_only() {
-                                    send(&mut ws, Message::Binary(dave.key_package()?.into())).await?;
+                                if !ws_tx.try_json(speaking(false, false, ssrc)) {
+                                    reconnect = Some("Voice signaling queue backed up");
+                                    continue;
+                                }
+                                if !dave.transport_only()
+                                    && !ws_tx.try_send(Message::Binary(dave.key_package()?.into()))
+                                {
+                                    reconnect = Some("Voice signaling queue backed up");
+                                    continue;
                                 }
                                 emit(Status::Securing);
                             }
                             // Speaking: maps another user's SSRC.
                             5 => {
                                 let user = id(data, "user_id")?;
-                                if user != credentials.user && dave.contains(user) {
+                                if user != credentials.user {
                                     let value = u32::try_from(number(data, "ssrc")?).map_err(|_| "Invalid voice SSRC")?;
-                                    announce(&mut mixer, user, value, credentials.stage)?;
+                                    if value != 0 {
+                                        announce(&mut mixer, user, value, credentials.stage)?;
+                                    }
                                 }
                             }
                             // Clients Connect
@@ -1655,7 +1768,10 @@ pub(crate) async fn run(
                                         dave.ready = false;
                                     }
                                 } else {
-                                    json_send(&mut ws, ready_for_transition(id)).await?;
+                                    if !ws_tx.try_json(ready_for_transition(id)) {
+                                        reconnect = Some("Voice signaling queue backed up");
+                                        continue;
+                                    }
                                 }
                             }
                             // DAVE Execute Transition
@@ -1672,7 +1788,10 @@ pub(crate) async fn run(
                                     capture_reset = true;
                                     dave.reinitialize()?;
                                     deadline = Some(Instant::now() + Duration::from_secs(30));
-                                    send(&mut ws, Message::Binary(dave.key_package()?.into())).await?;
+                                    if !ws_tx.try_send(Message::Binary(dave.key_package()?.into())) {
+                                        reconnect = Some("Voice signaling queue backed up");
+                                        continue;
+                                    }
                                 }
                             }
                             // Resumed
@@ -1680,7 +1799,10 @@ pub(crate) async fn run(
                                 if !resuming {
                                     return Err("Unexpected voice resumption");
                                 }
-                                json_send(&mut ws, speaking(false, false, ssrc)).await?;
+                                if !ws_tx.try_json(speaking(false, false, ssrc)) {
+                                    reconnect = Some("Voice signaling queue backed up");
+                                    continue;
+                                }
                                 speaking_now = false;
                                 speaking_priority = false;
                                 silence = 0;
@@ -1694,7 +1816,7 @@ pub(crate) async fn run(
                             // Client connect with SSRCs (video-capable clients); only audio is used.
                             12 => {
                                 let user = id(data, "user_id")?;
-                                if user != credentials.user && dave.contains(user)
+                                if user != credentials.user
                                     && let Some(value) = data["audio_ssrc"].as_u64().and_then(|v| u32::try_from(v).ok())
                                     && value != 0
                                 {
@@ -1752,8 +1874,30 @@ pub(crate) async fn run(
                             25 => dave.session.set_external_sender(data).map_err(|_| "DAVE external sender validation failed")?,
                             // Proposals
                             27 => {
-                                if let Some(response) = dave.proposals(data)? {
-                                    send(&mut ws, Message::Binary(response.into())).await?;
+                                match dave.proposals(data) {
+                                    Ok(Some(response)) => {
+                                        if !ws_tx.try_send(Message::Binary(response.into())) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        log::warn!("voice: DAVE proposals failed ({err}); resetting MLS session");
+                                        if !ws_tx.try_json(invalid_commit_welcome(0)) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
+                                        }
+                                        dave.reset()?;
+                                        if !ws_tx.try_send(Message::Binary(dave.key_package()?.into())) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
+                                        }
+                                        capture_reset = true;
+                                        mixer.clear();
+                                        deadline = Some(Instant::now() + Duration::from_secs(30));
+                                        emit(Status::Securing);
+                                    }
                                 }
                             }
                             // Announce commit transition / welcome
@@ -1762,8 +1906,9 @@ pub(crate) async fn run(
                                 waiting_announced = false;
                                 match dave.group_changed(opcode, data) {
                                     Ok(id) => {
-                                        if id != 0 {
-                                            json_send(&mut ws, ready_for_transition(id)).await?;
+                                        if id != 0 && !ws_tx.try_json(ready_for_transition(id)) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
                                         }
                                     }
                                     Err(_) => {
@@ -1771,9 +1916,15 @@ pub(crate) async fn run(
                                             return Err("Truncated DAVE transition");
                                         }
                                         let id = u16::from_be_bytes([data[0], data[1]]);
-                                        json_send(&mut ws, invalid_commit_welcome(id)).await?;
+                                        if !ws_tx.try_json(invalid_commit_welcome(id)) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
+                                        }
                                         dave.reset()?;
-                                        send(&mut ws, Message::Binary(dave.key_package()?.into())).await?;
+                                        if !ws_tx.try_send(Message::Binary(dave.key_package()?.into())) {
+                                            reconnect = Some("Voice signaling queue backed up");
+                                            continue;
+                                        }
                                     }
                                 }
                                 // A live call only re-announces Ready.
@@ -1789,7 +1940,12 @@ pub(crate) async fn run(
                             _ => return Err("Unsupported DAVE opcode; call stopped"),
                         }
                     }
-                    Message::Ping(data) => send(&mut ws, Message::Pong(data)).await?,
+                    Message::Ping(data) => {
+                        if !ws_tx.try_send(Message::Pong(data)) {
+                            reconnect = Some("Voice signaling queue backed up");
+                            continue;
+                        }
+                    }
                     Message::Close(Some(frame)) => return Err(close_reason(u16::from(frame.code))),
                     Message::Close(None) => return Err("Discord voice connection closed; rejoin the call"),
                     Message::Pong(_) => {}

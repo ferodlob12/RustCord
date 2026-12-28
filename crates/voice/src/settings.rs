@@ -361,10 +361,11 @@ impl Processing {
             // RNNoise works on 16-bit-scaled samples.
             let mut input = [0.0f32; HOP];
             let mut output = [0.0f32; HOP];
-            // Measure before denoising. RNNoise can turn a broadband burst into
-            // something narrow enough to resemble a vowel.
+            // Detect broadband clicks (key strikes) and baseline periodicity on the raw input
+            // before denoising, and also accept high-confidence denoised periodic speech so
+            // steady background noise (fans, AC) doesn't block real voice.
             let residual = prediction_error(frame);
-            let (crest, low, periodic) = voice_features(frame);
+            let (raw_crest, raw_low, raw_periodic) = voice_features(frame);
             let mut speech = 0.0f32;
             for hop in frame.chunks_exact_mut(HOP) {
                 for (scaled, sample) in input.iter_mut().zip(hop.iter()) {
@@ -380,17 +381,25 @@ impl Processing {
                     };
                 }
             }
+            let (post_crest, post_low, post_periodic) = voice_features(frame);
             // A voice is pitched, mostly below 2 kHz, and not a sudden broadband click. Only
             // that opens the gate: RNNoise alone also calls key strikes and breaths speech.
             // (Its output is a hop behind its input, so a click's ringing can still
             // resemble a vowel in the next frame.)
-            let attack = residual > 0.25 && crest > 0.45;
+            let attack = residual > 0.25 && raw_crest > 0.45;
             let likely = speech.is_finite() && speech >= 0.3;
-            let voiced = likely && low > 0.3 && crest < 0.6 && periodic;
+            let raw_voiced = likely && raw_low > 0.3 && raw_crest < 0.6 && raw_periodic;
+            let denoised_voiced = speech.is_finite()
+                && speech >= 0.85
+                && post_low > 0.3
+                && post_crest < 0.6
+                && post_periodic
+                && residual < 0.20;
+            let voiced = raw_voiced || denoised_voiced;
             // The hiss of an "s" or "sh" can come 150 ms before its vowel, longer than the
             // gate's lead-in. Unlike clicks and breaths it is steady, predictable and
             // almost all above 4 kHz.
-            let sibilant = likely && low < 0.15 && crest < 0.45 && residual < 0.05;
+            let sibilant = likely && raw_low < 0.15 && raw_crest < 0.45 && residual < 0.05;
             self.speech = Some((voiced || sibilant) && !attack && self.transient <= 1);
             self.transient = if attack { 2 } else { self.transient.saturating_sub(1) };
         } else {
@@ -936,5 +945,36 @@ mod tests {
         // Restore defaults.
         set_vad_priority(false);
         set_push_to_talk(None);
+    }
+
+    #[test]
+    fn voice_isolation_evaluates_periodicity_after_rnnoise() {
+        let _serial = test_serial();
+        ISOLATION.store(true, Ordering::Release);
+        ECHO_CANCELLATION.store(false, Ordering::Release);
+        let mut proc = Processing::default();
+        let mut state: u32 = 0x1234_5678;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        // Feed ~400 ms of voiced harmonic speech (180 Hz fundamental + harmonics) with steady noise (~6 dB SNR).
+        let mut opened = false;
+        for f in 0..20 {
+            let mut frame: Frame = std::array::from_fn(|i| {
+                let t = (f * 960 + i) as f32 / 48_000.0;
+                let voice = 0.25 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 360.0 * t).sin()
+                    + 0.06 * (2.0 * std::f32::consts::PI * 540.0 * t).sin();
+                (voice + 0.09 * noise()).clamp(-1.0, 1.0)
+            });
+            proc.apply(&mut frame);
+            if proc.isolation_speech() == Some(true) {
+                opened = true;
+            }
+        }
+        assert!(opened, "voiced speech in steady background noise should open Voice Isolation");
     }
 }

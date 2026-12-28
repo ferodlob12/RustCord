@@ -74,11 +74,22 @@ impl Agc {
             .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         let ceiling = if peak > 0.0 { PEAK / peak } else { f32::MAX };
         let end = 10f32.powf(self.gain_db / 20.0).min(ceiling);
-        let start = self.applied.min(ceiling);
+        let start = self.applied;
         if start != 1.0 || end != 1.0 {
-            let step = (end - start) / frame.len() as f32;
-            for (index, sample) in frame.iter_mut().enumerate() {
-                *sample = (*sample * (start + step * index as f32)).clamp(-1.0, 1.0);
+            if end < start {
+                // Fast continuous ramp (~2 ms = 96 samples) avoids a hard step on soft samples
+                // while still hard-bounding peaks to -1 dBFS (`PEAK`).
+                let ramp = 96.min(frame.len());
+                let step = (end - start) / ramp as f32;
+                for (index, sample) in frame.iter_mut().enumerate() {
+                    let g = if index < ramp { start + step * index as f32 } else { end };
+                    *sample = (*sample * g).clamp(-PEAK, PEAK);
+                }
+            } else {
+                let step = (end - start) / frame.len() as f32;
+                for (index, sample) in frame.iter_mut().enumerate() {
+                    *sample = (*sample * (start + step * index as f32)).clamp(-1.0, 1.0);
+                }
             }
         }
         self.applied = end;

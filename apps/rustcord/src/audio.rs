@@ -162,6 +162,9 @@ pub struct AudioPlayer {
     output: Option<MixerDeviceSink>,
     /// Selected speaker device id (`None`: system default).
     output_device: Option<String>,
+    /// Last seen OS default output device id when following system default.
+    default_output_id: Option<String>,
+    default_output_checked: Option<Instant>,
     /// Sounds started and left to play out (cues, the soundboard): kept to
     /// know when the output falls quiet.
     effects: Vec<(Option<u64>, Sink)>,
@@ -673,11 +676,19 @@ impl AudioPlayer {
     }
 
     fn open_output(&mut self) -> Option<&MixerDeviceSink> {
+        // Follow OS default output device changes even while a call holds the sink open.
+        if self.output_device.is_none() && self.output.is_some() && self.default_output_changed() {
+            log::info!("audio: default output device changed; reopening sink");
+            self.output = None;
+            self.ring = None;
+        }
         if self.output.is_none() {
             match open_sink(self.output_device.as_deref()) {
                 Ok(mut out) => {
                     out.log_on_drop(false);
                     self.output = Some(out);
+                    self.default_output_id = current_default_output_id();
+                    self.default_output_checked = Some(Instant::now());
                 }
                 Err(e) => {
                     log::warn!("voice cue: no audio output: {e}");
@@ -686,6 +697,15 @@ impl AudioPlayer {
             }
         }
         self.output.as_ref()
+    }
+
+    fn default_output_changed(&mut self) -> bool {
+        if self.default_output_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return false;
+        }
+        self.default_output_checked = Some(Instant::now());
+        let now = current_default_output_id();
+        now.is_some() && now != self.default_output_id
     }
 
     /// Play one of Discord's sounds on the system's default speakers. Independent of the
@@ -758,6 +778,11 @@ impl AudioPlayer {
 }
 
 /// Open the chosen speaker device when available, falling back to the system default.
+fn current_default_output_id() -> Option<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    rodio::cpal::default_host().default_output_device().and_then(|d| d.id().ok()).map(|id| id.to_string())
+}
+
 fn open_sink(wanted: Option<&str>) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
     if let Some(id) = wanted {

@@ -267,7 +267,7 @@ impl Shared {
             return;
         };
         sender.send_modify(change);
-        let current = *sender.borrow();
+        let current = sender.borrow();
         if let Some(audio) = self.lock_audio().as_ref() {
             audio.set_controls(current.muted, current.deafened);
         }
@@ -548,17 +548,11 @@ fn forward(
 }
 
 /// Store a playback percentage; 100% frees the slot. At most 64 users are tracked.
-fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: u16) {
-    if let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == user) {
-        *slot = if percent == 100 {
-            (0, 100)
-        } else {
-            (user, percent)
-        };
-    } else if percent != 100
-        && let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == 0)
-    {
-        *slot = (user, percent);
+fn set_volume(volumes: &mut std::collections::HashMap<u64, u16>, user: u64, percent: u16) {
+    if percent == 100 {
+        volumes.remove(&user);
+    } else if volumes.contains_key(&user) || volumes.len() < transport::MAX_USER_VOLUMES {
+        volumes.insert(user, percent);
     }
 }
 
@@ -1572,17 +1566,17 @@ mod tests {
 
     #[test]
     fn user_volumes_are_clamped_and_slots_reused() {
-        let mut volumes = [(0, 100); 64];
+        let mut volumes = std::collections::HashMap::new();
         set_volume(&mut volumes, 7, 50);
-        assert_eq!(volumes[0], (7, 50));
+        assert_eq!(volumes.get(&7), Some(&50));
         set_volume(&mut volumes, 7, 200);
-        assert_eq!(volumes[0], (7, 200));
+        assert_eq!(volumes.get(&7), Some(&200));
         set_volume(&mut volumes, 7, 100);
-        assert_eq!(volumes[0], (0, 100));
+        assert!(!volumes.contains_key(&7));
         for user in 1..=70 {
             set_volume(&mut volumes, user, 10);
         }
-        assert_eq!(volumes.iter().filter(|(id, _)| *id != 0).count(), 64);
+        assert_eq!(volumes.len(), 70);
         // The handle converts 0.0..=2.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
         handle.set_user_volume(9, 3.5);
@@ -1590,11 +1584,11 @@ mod tests {
         handle.set_user_volume(11, 0.256);
         handle.set_user_volume(12, f32::NAN);
         handle.set_self_mute(true);
-        let controls = *receiver.borrow();
-        assert!(controls.user_volumes.contains(&(9, 200)));
-        assert!(controls.user_volumes.contains(&(10, 0)));
-        assert!(controls.user_volumes.contains(&(11, 26)));
-        assert!(!controls.user_volumes.iter().any(|(id, _)| *id == 12));
+        let controls = receiver.borrow().clone();
+        assert_eq!(controls.user_volumes.get(&9), Some(&200));
+        assert_eq!(controls.user_volumes.get(&10), Some(&0));
+        assert_eq!(controls.user_volumes.get(&11), Some(&26));
+        assert!(!controls.user_volumes.contains_key(&12));
         assert!(controls.muted && !controls.deafened);
         handle.set_self_deaf(true);
         assert!(receiver.borrow().deafened);

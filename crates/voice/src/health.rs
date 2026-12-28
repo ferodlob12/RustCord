@@ -47,6 +47,8 @@ counters! {
     CAPTURE_DROPPED: "microphone frames dropped",
     // Sound the system lost before RustCord could read it.
     CAPTURE_GAPS: "microphone gaps",
+    // DAVE E2EE decryption failures on incoming audio.
+    DAVE_DECRYPT_FAILED: "DAVE decrypt failures",
 }
 /// The worst lateness of a media tick since the last report, in milliseconds.
 pub(crate) static WORST_LATE_MS: AtomicU32 = AtomicU32::new(0);

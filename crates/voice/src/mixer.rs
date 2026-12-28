@@ -7,6 +7,7 @@
 //! RustCord: a lost packet is rebuilt from the next one's in-band FEC when it is here.
 use crate::{Frame, crypto::MAX_PARTICIPANTS, jitter::Jitter};
 use opus2::{Channels, Decoder};
+use std::collections::HashMap;
 
 struct Speaker {
     user: u64,
@@ -24,12 +25,11 @@ pub(crate) struct Mixer {
 }
 impl Mixer {
     pub fn announce(&mut self, user: u64, ssrc: u32) -> Result<(), &'static str> {
-        if self
-            .speakers
-            .iter()
-            .any(|s| s.ssrc == ssrc && s.user != user)
-        {
-            return Err("Voice SSRC belongs to another participant");
+        if ssrc == 0 {
+            return Ok(());
+        }
+        if let Some(pos) = self.speakers.iter().position(|s| s.ssrc == ssrc && s.user != user) {
+            self.speakers.swap_remove(pos);
         }
         if self
             .speakers
@@ -99,32 +99,25 @@ impl Mixer {
             .map(|s| s.user)
     }
     /// Someone is talking and heard: not turned all the way down (a local mute is volume 0).
-    pub fn heard_speaking(&self, volumes: &[(u64, u16)]) -> bool {
+    pub fn heard_speaking(&self, volumes: &HashMap<u64, u16>) -> bool {
         self.speakers.iter().any(|s| {
-            s.activity > 0
-                && volumes
-                    .iter()
-                    .take(64)
-                    .find(|(user, _)| *user == s.user)
-                    .is_none_or(|(_, percent)| *percent > 0)
+            s.activity > 0 && volumes.get(&s.user).is_none_or(|percent| *percent > 0)
         })
     }
     /// Mix one 20ms frame, preserving up to 120ms packets without bursting playback queues.
     #[cfg(test)]
     pub fn pop(&mut self) -> (Option<Frame>, bool) {
-        self.pop_with_volumes(&[])
+        self.pop_with_volumes(&HashMap::new())
     }
-    pub fn pop_with_volumes(&mut self, volumes: &[(u64, u16)]) -> (Option<Frame>, bool) {
+    pub fn pop_with_volumes(&mut self, volumes: &HashMap<u64, u16>) -> (Option<Frame>, bool) {
         let mut output = [0.0; 960];
         let mut active = false;
         let mut heard = false;
         for speaker in &mut self.speakers {
             let gain = f32::from(
                 volumes
-                    .iter()
-                    .take(64)
-                    .find(|(user, _)| *user == speaker.user)
-                    .map_or(100, |(_, percent)| (*percent).min(200)),
+                    .get(&speaker.user)
+                    .map_or(100, |percent| (*percent).min(200)),
             ) / 100.0;
             let mut energy = 0.0;
             let mut filled = 0;
@@ -189,10 +182,10 @@ impl Mixer {
             }
             speaker.activity = crate::activity::hold(energy, speaker.activity);
         }
-        // Many people talking at once are hard-limited, not compressed.
+        // Many people talking at once are softly limited rather than hard-clipped.
         output
             .iter_mut()
-            .for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+            .for_each(|sample| *sample = crate::audio::soft_limit(*sample));
         (active.then_some(output), heard)
     }
 }
@@ -247,7 +240,6 @@ mod tests {
             together.push(ssrc, 7, packet.clone());
             single.push(ssrc, 7, packet);
         }
-        assert!(together.announce(3, 11).is_err());
         for _ in 0..2 {
             assert!(together.pop().0.is_none());
             assert!(alice.pop().0.is_none());
@@ -259,12 +251,16 @@ mod tests {
         assert!(a.iter().any(|s| s.abs() > 0.01));
         assert!(b.iter().any(|s| s.abs() > 0.01));
         for i in 0..960 {
-            assert!((mixed[i] - (a[i] + b[i]).clamp(-1.0, 1.0)).abs() < 0.0001);
+            assert!((mixed[i] - crate::audio::soft_limit(a[i] + b[i])).abs() < 0.0001);
         }
         together.remove(1);
         assert_eq!(together.user(11), None);
         together.clear();
         assert!(together.pop().0.is_none());
+        let mut reassign = Mixer::default();
+        reassign.announce(1, 11).unwrap();
+        reassign.announce(3, 11).unwrap();
+        assert_eq!(reassign.user(11), Some(3));
         for user in 3..(crate::crypto::MAX_PARTICIPANTS as u64 + 1) {
             together.announce(user, user as u32 + 100).unwrap();
         }
@@ -284,12 +280,13 @@ mod tests {
                 (vec![(99, 0)], 0.3),
                 (vec![(1, u16::MAX)], 0.4),
             ] {
+                let map: HashMap<u64, u16> = volumes.into_iter().collect();
                 for speaker in &mut mixer.speakers {
                     speaker.pcm.fill(speaker.user as f32 * 0.1);
                     speaker.offset = 0;
                     speaker.length = 960;
                 }
-                let frame = mixer.pop_with_volumes(&volumes).0.unwrap();
+                let frame = mixer.pop_with_volumes(&map).0.unwrap();
                 assert!(
                     frame
                         .iter()
@@ -301,13 +298,14 @@ mod tests {
                 speaker.pcm.fill(0.8);
                 speaker.offset = 0;
             }
+            let loud: HashMap<u64, u16> = [(1, 200)].into_iter().collect();
             assert!(
                 mixer
-                    .pop_with_volumes(&[(1, 200)])
+                    .pop_with_volumes(&loud)
                     .0
                     .unwrap()
                     .iter()
-                    .all(|s| *s == 1.0)
+                    .all(|s| *s > 0.99 && *s <= 1.0)
             );
         }
     }
