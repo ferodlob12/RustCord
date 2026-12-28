@@ -520,7 +520,7 @@ mod ready_lite {
 
     static GUILD: Keep = Keep {
         keys: &[
-            "id", "name", "icon", "owner_id", "unavailable", "properties", "members", "presences", "voice_states",
+            "id", "name", "icon", "owner_id", "unavailable", "properties", "members", "presences", "voice_states", "stage_instances",
             // Boost level / count and banner: top-level on user READY guilds
             // (the channel list header and Server Boosts page need them).
             "premium_subscription_count", "premium_tier", "banner", "features", "premium_progress_bar_enabled",
@@ -1296,6 +1296,21 @@ mod tests {
         // Snapshot reload runs `parse_ready` on the serialized `READY` data.
         let reloaded = parse_ready(&parsed.data.to_string()).unwrap();
         assert_eq!(reloaded["guilds"][0]["threads"], parsed.data["guilds"][0]["threads"]);
+    }
+
+    #[test]
+    fn ready_keeps_stage_instances() {
+        let text = r#"{"t":"READY","s":1,"op":0,"d":{
+            "user":{"id":"1","username":"me"},
+            "guilds":[{"id":"10","name":"g","stage_instances":[
+                {"id":"30","guild_id":"10","channel_id":"40","topic":"Town Hall","privacy_level":2}
+            ]}]
+        }}"#;
+        let parsed = parse_payload(text).unwrap();
+        let stages = parsed.data["guilds"][0]["stage_instances"].as_array().expect("stage_instances preserved");
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0]["channel_id"], "40");
+        assert_eq!(stages[0]["topic"], "Town Hall");
     }
 
     #[test]

@@ -179,6 +179,11 @@ enum Pick {
     FriendNickname,
     Volume(f32, bool),
     StreamVolume(f32, bool),
+    WatchStream(Id),
+    StopWatching(Id),
+    StreamSettings,
+    Focus(Id),
+    Stage(crate::ui::stage::StageAct),
     LocalMute,
     SoundboardMute,
     DisableVideo,
@@ -1077,6 +1082,10 @@ impl RustCord {
         let local_mute = self.voice_ui.locally_muted(uid);
         let soundboard_mute = self.voice_ui.soundboard_muted(uid);
         let video_disabled = self.voice_ui.video_disabled(uid);
+        let stage_rows = their_voice.map(|ch| self.stage_user_items(uid, ch)).unwrap_or_default();
+        let can_change_stream = is_me && self.can_change_stream();
+        let watching_them = !is_me && self.watching.iter().any(|w| w.streamer == uid);
+        let focus = their_voice.filter(|ch| in_my_call && self.call_has_camera(*ch)).map(|_| self.camera.focused == Some(uid));
         let move_rows: Vec<(Id, String)> = their_voice.map(|from| move_targets(&self.store, from)).unwrap_or_default().into_iter().map(|c| (c, self.store.channel_name(c))).collect();
         let deaf = self.self_deaf;
         let gs = &self.store.guilds[&g];
@@ -1121,8 +1130,17 @@ impl RustCord {
                 if in_my_call {
                     rows.group();
                     if is_me {
+                        if can_change_stream {
+                            rows.item(ui, Some(crate::golive::SCREEN), "Stream Settings", false, Pick::StreamSettings);
+                        }
                         rows.check(ui, "Deafen", deaf, Pick::SelfDeafen);
+                        if let Some(focused) = focus {
+                            rows.item(ui, None, if focused { "Unfocus This Person" } else { "Focus This Person" }, false, Pick::Focus(uid));
+                        }
                     } else {
+                        if flags.streaming {
+                            rows.item(ui, Some(crate::golive::SCREEN), if watching_them { "Stop Watching" } else { "Watch Stream" }, false, if watching_them { Pick::StopWatching(uid) } else { Pick::WatchStream(uid) });
+                        }
                         rows.begin(ui);
                         let top = ui.cursor().top();
                         let mut v = volume;
@@ -1144,6 +1162,15 @@ impl RustCord {
                         rows.check(ui, "Mute", local_mute, Pick::LocalMute);
                         rows.check(ui, "Mute Soundboard", soundboard_mute, Pick::SoundboardMute);
                         rows.check(ui, "Disable Video", video_disabled, Pick::DisableVideo);
+                        if let Some(focused) = focus {
+                            rows.item(ui, None, if focused { "Unfocus This Person" } else { "Focus This Person" }, false, Pick::Focus(uid));
+                        }
+                    }
+                }
+                if !stage_rows.is_empty() {
+                    rows.group();
+                    for (label, act) in &stage_rows {
+                        rows.item(ui, None, label, false, Pick::Stage(*act));
                     }
                 }
                 rows.group();
@@ -1346,6 +1373,15 @@ impl RustCord {
             Pick::FriendNickname => self.open_friend_nickname(uid),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
+            Pick::WatchStream(uid) => {
+                if let Some(ch) = self.mod_voice_channel(g, uid) {
+                    self.watch_from_list(uid, ch);
+                }
+            }
+            Pick::StopWatching(uid) => self.stop_watch(uid),
+            Pick::StreamSettings => self.open_share_picker(),
+            Pick::Focus(uid) => self.focus_camera(uid),
+            Pick::Stage(act) => self.stage_act(act),
             Pick::LocalMute => self.toggle_local_mute(uid),
             Pick::SoundboardMute => self.toggle_soundboard_mute(uid),
             Pick::DisableVideo => self.toggle_user_video(uid),

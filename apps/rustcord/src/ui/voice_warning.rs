@@ -77,6 +77,12 @@ pub struct VoiceWarning {
     seen: Option<(Id, HashSet<Id>)>,
 }
 
+impl VoiceWarning {
+    pub fn joining(&self, channel: Id) -> bool {
+        self.open.as_ref().is_some_and(|w| w.channel == channel && matches!(w.kind, Kind::Join { .. }))
+    }
+}
+
 struct Warning {
     channel: Id,
     kind: Kind,

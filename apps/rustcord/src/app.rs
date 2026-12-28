@@ -2529,7 +2529,7 @@ impl RustCord {
             },
             Event::Shop(result) => self.shop = Some(result),
             Event::Voice(gen, e) => self.on_voice_event(gen, e),
-            Event::Camera(result) => self.on_camera(result),
+            Event::Camera { gen, result } => self.on_camera(gen, result),
             Event::CameraFeeds(feeds) => self.camera.set_feeds(feeds, &self.voice_ui.prefs.disabled_videos),
             Event::Stream(gen, e) => self.on_stream_event(gen, e),
             Event::StreamHandle(gen, own, watch) => self.on_stream_handle(gen, own, watch),
@@ -2905,6 +2905,9 @@ impl RustCord {
                 }
                 if !d["unavailable"].as_bool().unwrap_or(false) {
                     if let Some(id) = Id::from_value(&d["id"]) {
+                        if self.voice.as_ref().is_some_and(|v| v.guild == Some(id)) {
+                            self.clear_voice_session();
+                        }
                         self.forget_onboarding_guild(id);
                         self.store.remove_guild(id);
                         if self.current_guild == Some(id) {
@@ -3161,11 +3164,11 @@ impl RustCord {
                 let here = |app: &Self| ours.is_some_and(|c| user.is_some_and(|u| app.store.voice.get(&c).is_some_and(|l| l.contains(&u))));
                 let (was_live, was_here) = (live(self), here(self));
                 self.store.voice_state_update(&d);
-                self.stage_voice_state(&d);
                 if was_live != live(self) && (was_here || here(self)) {
                     self.voice_cue(if was_live { crate::audio::Cue::StreamEnded } else { crate::audio::Cue::StreamStarted });
                 }
                 self.voice_dispatch(name, &d);
+                self.stage_voice_state(&d);
                 self.voice_warning_watch();
             }
             // (Several voice changes at once, each as it would come alone.)

@@ -106,6 +106,7 @@ fn own_voice_state(guild: Option<Id>, channel: Id, answered: bool, my_session: O
         return OwnState::Ignore;
     }
     match at {
+        None if !answered => OwnState::Ignore,
         None => OwnState::Gone,
         Some(c) if c != channel && !answered => OwnState::Ignore,
         Some(c) => OwnState::In(c),
@@ -1011,7 +1012,12 @@ impl RustCord {
         }
         let ringing: Vec<Id> = d["ringing"].as_array().into_iter().flatten().filter_map(Id::from_value).collect();
         let me = self.store.me_id();
-        log::info!("call: {name} in {channel}, ringing {} ({})", ringing.len(), if me.is_some_and(|m| ringing.contains(&m)) { "including you" } else { "not you" });
+        let was_ringing = me.is_some_and(|m| self.calls.get(&channel).is_some_and(|c| c.ringing.contains(&m)));
+        let now_ringing = me.is_some_and(|m| ringing.contains(&m));
+        if now_ringing && !was_ringing {
+            self.dismissed_calls.remove(&channel);
+        }
+        log::info!("call: {name} in {channel}, ringing {} ({})", ringing.len(), if now_ringing { "including you" } else { "not you" });
         let region = d["region"].as_str().map(str::to_string);
         self.calls.insert(channel, DmCall { ringing, region });
     }
@@ -1053,7 +1059,7 @@ impl RustCord {
         // As Discord's client does: ask whether the DM can be rung, then join and ring.
         log::info!("call: asking Discord whether {channel} can be rung");
         self.call_check = Some(channel);
-        self.api("call-check", reqwest::Method::GET, format!("/channels/{channel}/call"), None);
+        self.api(&format!("call-check:{channel}"), reqwest::Method::GET, format!("/channels/{channel}/call"), None);
     }
 
     /// Someone is calling: the DM whose call rings you (not one you're in or dismissed).
@@ -1157,11 +1163,13 @@ impl RustCord {
                     }
                 }
                 Some(v) if v.channel == channel => {}
+                _ if self.call_check == Some(channel) => {}
                 _ => self.camera_when_connected = None,
             }
         }
-        if let Some(answer) = self.api_take("call-check") {
-            if let Some(channel) = self.call_check.take() {
+        if let Some(channel) = self.call_check {
+            if let Some(answer) = self.api_take(&format!("call-check:{channel}")) {
+                self.call_check = None;
                 match answer {
                     Ok(v) => {
                         let ringable = v["ringable"].as_bool().unwrap_or(false);
@@ -1489,8 +1497,6 @@ impl RustCord {
         }
         // (Picking a voice channel is using Discord, for being away.)
         crate::presence::active();
-        // (A Stage's audience sends nothing from the mic, from the start.)
-        self.stage_ui_joining(channel);
         let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         // A server you're previewing can't be talked in (Discord's client
         // allows a lurker no Connect).
@@ -1506,6 +1512,9 @@ impl RustCord {
             self.toast(why, true);
             return;
         }
+        self.call_check = None;
+        // (A Stage's audience sends nothing from the mic, from the start.)
+        self.stage_ui_joining(channel);
         if self.voice.is_some() {
             // Streams belong to the channel you're leaving.
             self.end_streams();
@@ -1690,6 +1699,22 @@ impl RustCord {
         }
     }
 
+    /// Clear all local call/Stage/stream state when the call ends outside `leave_voice`.
+    pub(crate) fn clear_voice_session(&mut self) {
+        self.stage_ui_joining_none();
+        if self.noise_popout_open() || self.voice_ui.test_deafened {
+            self.ctx.data_mut(|d| d.remove::<bool>(egui::Id::new(NOISE_POPOUT)));
+            self.voice_ui.mic_test = None;
+            self.voice_ui.test_deafened = false;
+        }
+        self.ring_when_connected = None;
+        self.camera_when_connected = None;
+        self.end_streams();
+        self.backend.send(Command::VoiceDisconnect);
+        self.voice = None;
+        self.voice_warning_watch();
+    }
+
     pub fn leave_voice(&mut self) {
         self.stage_ui_joining_none();
         // The Noise Suppression popout and its mic test go with the call
@@ -1771,8 +1796,7 @@ impl RustCord {
                         if joined && (v.connected || v.dropped) {
                             // Joined voice elsewhere: Discord moves the call there (like the official app).
                             log::info!("voice: joined on another device; leaving here");
-                            self.backend.send(Command::VoiceDisconnect);
-                            self.voice = None;
+                            self.clear_voice_session();
                             self.toast(crate::i18n::tr("You joined voice on another device."), false);
                         }
                         return;
@@ -1787,8 +1811,7 @@ impl RustCord {
                     }
                     // Disconnected by a moderator, or left elsewhere.
                     OwnState::Gone => {
-                        self.backend.send(Command::VoiceDisconnect);
-                        self.voice = None;
+                        self.clear_voice_session();
                         self.voice_cue(crate::audio::Cue::Leave);
                         return;
                     }
@@ -1816,7 +1839,10 @@ impl RustCord {
                 }
             }
             "VOICE_SERVER_UPDATE" => {
-                let ours = Id::from_value(&d["guild_id"]).map_or(v.guild.is_none(), |g| Some(g) == v.guild);
+                let ours = match Id::from_value(&d["guild_id"]) {
+                    Some(g) => Some(g) == v.guild,
+                    None => v.guild.is_none() && Id::from_value(&d["channel_id"]).is_none_or(|c| c == v.channel),
+                };
                 if !ours {
                     return;
                 }
@@ -1827,6 +1853,8 @@ impl RustCord {
                     v.started = false;
                 } else {
                     log::info!("voice: voice server update without an endpoint (waiting for the next one)");
+                    v.server = None;
+                    v.started = false;
                 }
             }
             _ => return,
@@ -1910,7 +1938,8 @@ impl RustCord {
             }
         }
         let Some(v) = self.voice.as_mut() else { return };
-        if v.rejoin.is_some() || !voice_session_changed(&mut v.gateway_session, self.store.session_id.as_deref()) {
+        let changed = voice_session_changed(&mut v.gateway_session, self.store.session_id.as_deref());
+        if v.rejoin.is_some() || !changed {
             return;
         }
         // Not a failure of the call itself: don't spend the backoff on it.
@@ -1948,6 +1977,9 @@ impl RustCord {
                     Some(at) if r.departed || now >= at + LEAVE_WAIT => {
                         log::info!("voice: rejoining ({})", r.why);
                         v.rejoin = None;
+                        v.leave_pending = false;
+                        v.session_id = None;
+                        v.server = None;
                         v.joined_at = now;
                         self.backend.send(Command::VoiceState { guild: v.guild, channel: Some(v.channel), mute: self.is_self_muted(), deaf: self.self_deaf });
                         wake = Some(Duration::from_millis(500));
@@ -2060,7 +2092,7 @@ impl RustCord {
                     // Discord ended this device's call on purpose (rate limited): don't fight it.
                     Some(r) if r.contains("disconnected this device") => {
                         let channel = v.channel;
-                        self.voice = None;
+                        self.clear_voice_session();
                         self.voice_cue(crate::audio::Cue::Leave);
                         self.toast(crate::i18n::trf("Voice disconnected: {r}", &[("r", &r)]), true);
                         let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
@@ -2562,5 +2594,12 @@ mod tests {
         let before = prefs.custom_keybinds.clone();
         prefs.reset();
         assert_eq!(prefs.custom_keybinds, before);
+    }
+
+    #[test]
+    fn switching_dm_calls_ignores_previous_leave_until_answered() {
+        let leave = serde_json::json!({ "guild_id": null, "channel_id": null, "session_id": "s1" });
+        assert!(matches!(own_voice_state(None, Id(2), false, Some("s1"), &leave), OwnState::Ignore));
+        assert!(matches!(own_voice_state(None, Id(2), true, Some("s1"), &leave), OwnState::Gone));
     }
 }

@@ -558,7 +558,7 @@ impl RustCord {
                     .unwrap_or_else(|| rgb(TILE_COLORS[(id.0 >> 22) as usize % TILE_COLORS.len()]));
                 let color2 = theme.map(|(_, b)| rgb(b));
                 let flags = self.store.voice_flags_in(channel, id);
-                let (muted, deafened) = if Some(id) == me { (self.is_self_muted(), self.self_deaf) } else { (flags.muted, flags.deafened) };
+                let (muted, deafened) = if Some(id) == me { (self.is_self_muted() || flags.server_mute, self.self_deaf || flags.server_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
                 let live = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming || self.watching.iter().any(|w| w.channel == channel && w.streamer == id) };
                 let speaking = !ringing && self.is_speaking(id);
@@ -979,11 +979,14 @@ impl RustCord {
         // Camera, beside the mic.
         let camera = Rect::from_min_size(pos2(nub.right() + gap, cy - 20.0), vec2(btn, btn));
         let cam_on = self.camera.on.is_some();
-        let connected = self.voice.as_ref().is_some_and(|v| v.connected);
+        let stage_audience = self.my_stage().is_some_and(|(_, r)| r != crate::store::StageRole::Speaker);
+        let connected = self.voice.as_ref().is_some_and(|v| v.connected) && (!stage_audience || cam_on);
         let (fill, hover, tip) = if cam_on {
             (VOICE_GREEN, VOICE_GREEN.lerp_to_gamma(Color32::BLACK, 0.15), "Turn Off Camera")
         } else if self.camera.pending {
             (overlay(0.2), overlay(0.2), "Starting your camera…")
+        } else if stage_audience {
+            (Color32::TRANSPARENT, overlay(0.16), "Only Stage speakers can turn on their camera.")
         } else {
             (Color32::TRANSPARENT, overlay(0.16), if connected { "Turn On Camera" } else { "Turn On Camera (once you're connected)" })
         };
@@ -1748,7 +1751,9 @@ impl RustCord {
                 });
         });
         // Discord's Esc declines (and Ctrl + Enter answers, in shortcuts.rs).
-        decline |= ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if self.voice_ui.menu.is_none() && self.share_picker.is_none() {
+            decline |= ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         if accept {
             self.accept_call(channel);
         } else if decline {

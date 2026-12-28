@@ -926,6 +926,7 @@ impl Store {
         self.joined_threads.clear();
         self.thread_flags.clear();
         self.thread_mutes.clear();
+        self.stage_instances.clear();
 
         let merged = d["merged_members"].as_array();
         if let Some(guilds) = d["guilds"].as_array() {
@@ -994,7 +995,6 @@ impl Store {
         self.voice.clear();
         self.voice_at.clear();
         self.voice_flags.clear();
-        self.stage_instances.clear();
         if let Some(guilds) = d["guilds"].as_array() {
             for g in guilds {
                 let gid = Id::from_value(&g["id"]);
@@ -1229,6 +1229,9 @@ impl Store {
         if let Some(g) = self.guilds.remove(&id) {
             for c in g.channels {
                 self.channels.remove(&c);
+                self.voice.remove(&c);
+                self.voice_at.retain(|_, ch| *ch != c);
+                self.voice_flags.retain(|(ch, _), _| *ch != c);
             }
         }
         self.guild_order.retain(|g| *g != id);
@@ -4895,5 +4898,21 @@ mod tests {
         assert_eq!(store.mentions_by_guild().get(&Id(500)), None);
         store.mark_unread_from(Id(10), Id(5));
         assert!(store.guild_unread(Id(500)));
+    }
+
+    #[test]
+    fn load_ready_keeps_stage_instances() {
+        let mut store = Store::default();
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "guilds": [{
+                "id": "10",
+                "name": "G",
+                "channels": [{ "id": "40", "type": 13, "name": "stage" }],
+                "stage_instances": [{ "id": "30", "guild_id": "10", "channel_id": "40", "topic": "Town Hall", "privacy_level": 2 }]
+            }]
+        }));
+        let stage = store.stage_instances.get(&Id(40)).expect("stage instance kept");
+        assert_eq!(stage.topic, "Town Hall");
     }
 }

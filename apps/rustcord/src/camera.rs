@@ -19,6 +19,8 @@ pub struct CameraState {
     pub on: Option<Arc<voice::Camera>>,
     /// Asked to turn on; the backend is opening it.
     pub pending: bool,
+    /// Generation of the latest camera command so stale answers are ignored.
+    gen: u64,
     picture: LivePicture,
     /// Connected cameras, listed (on a thread) the first time something asks.
     devices: Option<Vec<voice::CameraDevice>>,
@@ -113,19 +115,25 @@ impl RustCord {
         }
         // One program reads a camera at a time: the test lets go first.
         self.stop_camera_test();
+        self.camera.gen = self.camera.gen.wrapping_add(1).max(1);
         self.camera.pending = true;
-        self.backend.send(Command::Camera(Some(self.voice_ui.prefs.camera_device.clone().unwrap_or_default())));
+        self.backend.send(Command::Camera { gen: self.camera.gen, device: Some(self.voice_ui.prefs.camera_device.clone().unwrap_or_default()) });
     }
 
     pub fn stop_camera(&mut self) {
+        self.camera.gen = self.camera.gen.wrapping_add(1).max(1);
         self.camera.on = None;
         self.camera.pending = false;
         self.camera.picture = LivePicture::default();
-        self.backend.send(Command::Camera(None));
+        self.backend.send(Command::Camera { gen: self.camera.gen, device: None });
     }
 
     /// The backend's answer: the camera is on (its handle), off, or failed.
-    pub fn on_camera(&mut self, result: Result<Option<Arc<voice::Camera>>, String>) {
+    pub fn on_camera(&mut self, gen: u64, result: Result<Option<Arc<voice::Camera>>, String>) {
+        // Ignore stale replies from superseded camera requests; gen 0 is an unsolicited stop (disconnect/move).
+        if gen != 0 && gen != self.camera.gen {
+            return;
+        }
         let wanted = std::mem::take(&mut self.camera.pending);
         match result {
             Ok(Some(camera)) if wanted => {
@@ -134,7 +142,10 @@ impl RustCord {
                 self.camera.picture = LivePicture::default();
             }
             // Turned off again while it was opening.
-            Ok(Some(_)) => self.backend.send(Command::Camera(None)),
+            Ok(Some(_)) => {
+                self.camera.gen = self.camera.gen.wrapping_add(1).max(1);
+                self.backend.send(Command::Camera { gen: self.camera.gen, device: None });
+            }
             Ok(None) => {
                 if self.camera.on.take().is_some() {
                     log::info!("camera: off");

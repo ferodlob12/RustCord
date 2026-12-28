@@ -503,9 +503,12 @@ impl RustCord {
         self.go_live.as_ref().is_some_and(|g| g.connected && g.handle.is_some() && g.changing.is_none()) && self.golive_ui.picking.is_none()
     }
 
-    /// The call you're in can be shared from (connected, not already live or choosing).
+    /// The call you're in can be shared from (connected, not already live or choosing, not Stage audience).
     pub fn can_go_live(&self) -> bool {
-        self.voice.as_ref().is_some_and(|v| v.connected) && self.go_live.is_none() && self.golive_ui.picking.is_none()
+        self.voice.as_ref().is_some_and(|v| v.connected)
+            && self.my_stage().is_none_or(|(_, r)| r == crate::store::StageRole::Speaker)
+            && self.go_live.is_none()
+            && self.golive_ui.picking.is_none()
     }
 
     fn premium_type(&self) -> u8 {
@@ -1226,6 +1229,7 @@ impl RustCord {
                     self.watch_stream(streamer);
                 }
                 Some(v) if v.channel == channel => self.ctx.request_repaint_after(Duration::from_millis(250)),
+                _ if self.voice_warning.joining(channel) => self.ctx.request_repaint_after(Duration::from_millis(250)),
                 _ => self.golive_ui.pending_watch = None,
             }
         }

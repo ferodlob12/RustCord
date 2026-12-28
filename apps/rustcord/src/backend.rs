@@ -210,7 +210,7 @@ pub enum Command {
     /// your presence; `config` None stops polling and clears it.
     MusicRichPresence { config: Option<rencord::plugins::music_rich_presence::Config> },
     /// Turn the camera on (this device id; "" = the first camera) or off, in the running call.
-    Camera(Option<String>),
+    Camera { gen: u64, device: Option<String> },
     /// Send a raw gateway payload (e.g. op 31, the soundboard sounds request).
     GatewaySend(serde_json::Value),
     /// Who READY tells Rich Presence programs they talk to. They can connect
@@ -418,7 +418,7 @@ pub enum Event {
     /// A call started: where its participants' camera pictures can be read.
     CameraFeeds(std::sync::Arc<voice::CameraFeeds>),
     /// The camera: on (its handle, for the preview), off, or why it couldn't start.
-    Camera(Result<Option<std::sync::Arc<voice::Camera>>, String>),
+    Camera { gen: u64, result: Result<Option<std::sync::Arc<voice::Camera>>, String> },
     /// A Go Live connection (yours or one you watch) changed, with its generation.
     Stream(u64, voice::StreamEvent),
     /// A Go Live connection started: its handle (yours, or the one you watch).
@@ -1505,7 +1505,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 // (Joining, leaving and rejoining all start without the camera: the
                 // call that was sending it is over.)
                 if std::mem::take(&mut video_on) {
-                    em.emit(Event::Camera(Ok(None)));
+                    em.emit(Event::Camera { gen: 0, result: Ok(None) });
                 }
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, mute, deaf, false)));
@@ -1516,7 +1516,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     *at = channel;
                     // The new channel's call starts without the camera.
                     if std::mem::take(&mut video_on) {
-                        em.emit(Event::Camera(Ok(None)));
+                        em.emit(Event::Camera { gen: 0, result: Ok(None) });
                         if let Some(g) = &gateway {
                             let _ = g.send(GatewayCommand::Send(voice_state(*guild, Some(channel), *mute, *deaf, false)));
                         }
@@ -1535,7 +1535,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         // The camera's pictures went to the old call: it stops,
                         // rather than show as on while nothing is sent.
                         if std::mem::take(&mut video_on) {
-                            em.emit(Event::Camera(Ok(None)));
+                            em.emit(Event::Camera { gen: 0, result: Ok(None) });
                             if let (Some(g), Some((guild, channel, mute, deaf))) = (&gateway, &voice_where) {
                                 let _ = g.send(GatewayCommand::Send(voice_state(*guild, Some(*channel), *mute, *deaf, false)));
                             }
@@ -1672,13 +1672,14 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::VoiceDisconnect => {
                 toggles = VoiceToggles::default();
+                voice_where = None;
                 mic_app = None;
                 mic_app_wanted = None;
                 if let Some(c) = call.take() {
                     c.disconnect();
                 }
                 if std::mem::take(&mut video_on) {
-                    em.emit(Event::Camera(Ok(None)));
+                    em.emit(Event::Camera { gen: 0, result: Ok(None) });
                 }
             }
             Command::SoundCloud { share } => {
@@ -1793,7 +1794,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     busy.store(false, SeqCst);
                 });
             }
-            Command::Camera(device) => {
+            Command::Camera { gen, device } => {
                 let was_on = video_on;
                 let result = match device {
                     None => {
@@ -1845,7 +1846,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
                     }
                 }
-                em.emit(Event::Camera(result));
+                em.emit(Event::Camera { gen, result });
             }
             Command::VoiceSuppress(on) => {
                 suppressed = on;

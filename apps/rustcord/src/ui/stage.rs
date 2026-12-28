@@ -119,6 +119,14 @@ impl RustCord {
             let was = before.is_some_and(|(_, r)| matches!(r, StageRole::Audience | StageRole::Requested | StageRole::Invited));
             if suppressed != was || before.is_none() {
                 self.backend.send(crate::backend::Command::VoiceSuppress(suppressed));
+                if suppressed && !was {
+                    if self.camera.on.is_some() || self.camera.pending {
+                        self.stop_camera();
+                    }
+                    if self.go_live.is_some() {
+                        self.stop_go_live();
+                    }
+                }
             }
             if let Some((channel, StageRole::Invited)) = now {
                 if before != now {

@@ -404,6 +404,7 @@ impl AudioPlayer {
             self.parked = Some((p.url, p.sink.get_pos(), p.duration));
         }
         self.output = None;
+        self.ring = None;
         self.quiet_since = None;
     }
 
@@ -749,6 +750,7 @@ impl AudioPlayer {
             self.parked = Some((p.url, p.sink.get_pos(), p.duration));
         }
         self.output = None;
+        self.ring = None;
         self.quiet_since = None;
         log::info!("audio: quiet for {} s, speakers closed", OUTPUT_IDLE.as_secs());
         None

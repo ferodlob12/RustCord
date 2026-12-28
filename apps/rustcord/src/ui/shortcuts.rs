@@ -1020,8 +1020,10 @@ impl RustCord {
                     }
                 }
                 Action::AnswerCall => {
-                    if let Some(ch) = self.incoming_call() {
-                        self.accept_call(ch);
+                    if self.store.my_status != "dnd" && !self.prefs.streaming_hides(|p| p.streamer_no_notifications) {
+                        if let Some(ch) = self.incoming_call() {
+                            self.accept_call(ch);
+                        }
                     }
                 }
                 Action::CurrentCall => {
