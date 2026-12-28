@@ -2,6 +2,7 @@
 
 mod badge_notice;
 mod call;
+pub(crate) mod captcha;
 pub(crate) mod call_popout;
 mod chat;
 mod code_view;
@@ -17,6 +18,7 @@ mod connections;
 mod embeds;
 pub mod reactions;
 mod expression;
+mod picker_keys;
 pub mod fake_nitro;
 pub mod forum;
 mod forward_source;
@@ -40,6 +42,7 @@ pub(crate) mod lock_window;
 mod login;
 mod members;
 mod mentions;
+pub(crate) mod mic_notice;
 pub mod message_keys;
 mod plugin_page;
 mod plugin_profiles;
@@ -82,8 +85,12 @@ pub mod gate;
 pub mod super_reactions;
 pub mod switcher;
 mod game_mode;
+mod message_box;
+
 mod system_lines;
 pub mod emoji_popout;
+pub mod role_popout;
+pub mod command_media;
 pub mod expression_favorites;
 mod gif_star;
 pub(crate) mod gif_folders;
@@ -104,6 +111,7 @@ mod palette;
 mod shortcuts;
 mod brand_icons;
 pub mod sidebar;
+mod spine;
 mod slash;
 mod typing_dots;
 mod typing_fx;
@@ -121,6 +129,7 @@ pub mod layout;
 pub mod voice_menu;
 pub mod voice_warning;
 pub mod sensitive;
+mod official_notice;
 pub mod standing;
 pub mod soundboard;
 pub mod badges;
@@ -134,6 +143,7 @@ pub mod guild_menu;
 pub mod channel_menu;
 pub(crate) mod text_preview;
 pub(crate) mod activity_invite;
+mod alerts;
 pub(crate) mod game_mentions;
 pub(crate) mod thread;
 pub mod user_guild_settings;
@@ -154,6 +164,8 @@ pub mod discover;
 pub mod voice_notice;
 pub mod streamer_notice;
 pub mod updates;
+mod quote_line;
+mod sub_line;
 mod team_message;
 pub mod whats_new;
 pub mod typed_shortcuts;
@@ -161,6 +173,7 @@ pub mod toast;
 mod translate_send;
 pub mod voice_message;
 pub mod fake_message_ui;
+pub use sub_line::{paint_line_emoji, InVoice, Size as LineSize, SubLine};
 
 use crate::app::{RustCord, Screen};
 use crate::dates::{Format, Relative, Shown};
@@ -524,6 +537,7 @@ impl RustCord {
         // Notices sit above the channel list and chat, right of the server list.
         let notice = self.voice_notice_shown();
         self.voice_notice_ui(ctx);
+        let notice = (!notice && self.mic_notice_ui(ctx)) || notice;
         let notice = (!notice && self.safe_mode_notice_ui(ctx)) || notice;
         let notice = self.preview_bar(ctx) || notice;
         self.view_as_notice_ui(ctx);
@@ -596,12 +610,16 @@ impl RustCord {
         if full_page || self.onboarding_blocked().is_some() {
             // (Nothing beside an application's page or onboarding: not a
             // split thread of a server whose onboarding holds it back.)
-        } else if self.search.is_some() {
-            SidePanel::right("search_panel")
-                .exact_width(420.0)
+        } else if self.showing_call_view() && self.search_sent.as_ref().is_some_and(|s| s.gallery.is_some()) {
+            // A voice channel's pictures and files, beside its call.
+            SidePanel::right("call_gallery")
+                .exact_width(search::RESULTS_WIDTH)
                 .resizable(false)
-                .frame(Frame::none().fill(t.bg_primary))
+                .frame(Frame::none().fill(t.bg_secondary))
                 .show(ctx, |ui| self.search_panel(ui));
+        } else if self.search.is_some() && !self.showing_call_view() && !guild_page {
+            // (What a search found is under the chat's header, in the member
+            // list's place: see `chat_side_panel`.)
         } else if self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) {
             // (Under a colour theme, its gradient: Discord's chat background.)
             SidePanel::right("new_thread")
@@ -715,6 +733,7 @@ impl RustCord {
         self.pins_popout(ctx);
         self.result_menu_ui(ctx);
         self.stranger_confirm_ui(ctx);
+        self.call_refused_ui(ctx);
         self.message_too_long_ui(ctx);
         self.channel_topic_ui(ctx);
         self.follow_ui(ctx);
@@ -785,6 +804,8 @@ impl RustCord {
         self.sticker_popout_ui(ctx);
         self.sound_dialog_ui(ctx);
         self.emoji_popout_ui(ctx);
+        self.role_popout_ui(ctx);
+        self.command_media_tidy(ctx);
         self.super_reaction_dialogs_ui(ctx);
         self.server_dialog_ui(ctx);
         self.join_prompt_ui(ctx);
@@ -796,6 +817,7 @@ impl RustCord {
         self.fetch_wanted_registry();
         self.media_viewer_ui(ctx);
         self.code_window(ctx);
+        self.violation_ui(ctx);
         self.chat_export_ui(ctx);
         if self.call_popout.is_none() {
             self.camera_confirm_ui(ctx);
@@ -808,12 +830,29 @@ impl RustCord {
 
     /// The refreshed user panel: a card floating over the bottom of the server
     /// and channel lists.
-    /// Under the chat header, beside the chat: the member list (server text
-    /// channels and group DMs) or the DM's profile, unless search / a new
-    /// thread has the window's right side.
+    /// Under the chat header, beside the chat: what a search found, else the
+    /// member list (server text channels and group DMs) or the DM's profile,
+    /// unless a new thread has the window's right side.
     pub(crate) fn chat_side_panel(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
-        if self.search.is_some() || self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) || self.split_thread().is_some() {
+        if self.search.is_some() {
+            let ctx = ui.ctx().clone();
+            SidePanel::right("search_panel")
+                .exact_width(search::RESULTS_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::none().fill(t.page(t.bg_secondary)).inner_margin(Margin { left: 1.0, ..Default::default() }))
+                .show_inside(ui, |ui| {
+                    let r = ui.max_rect().with_min_x(ui.max_rect().left() - 1.0);
+                    if !t.glass {
+                        paint_theme_surface(&ctx, ui.painter(), r, 0.0, surface::SIDEBAR, &t);
+                    }
+                    ui.painter().vline(r.left() + 0.5, r.y_range(), Stroke::new(1.0_f32, t.border_subtle));
+                    self.search_panel(ui);
+                });
+            return;
+        }
+        if self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) || self.split_thread().is_some() {
             return;
         }
         let in_guild_text = self.current_guild.is_some()
@@ -1185,16 +1224,26 @@ pub fn chat_anim(ui: &Ui, rect: Rect, url: &str) -> String {
 pub fn chat_gif_plays(ui: &Ui, rect: Rect) -> bool {
     // (The pointer's place, not a response's hover: the star and the ALT tag
     // on a GIF take that from it.)
-    gif_plays(animating(), GIF_AUTO_PLAY.load(std::sync::atomic::Ordering::Relaxed), eframe::pointer_over(ui, rect))
+    let on = |v: &std::sync::atomic::AtomicBool| v.load(std::sync::atomic::Ordering::Relaxed);
+    gif_plays(on(&ANIMATE) && !crate::hibernate::active(), on(&GIF_AUTO_PLAY) && !on(&REDUCED_MOTION), eframe::pointer_over(ui, rect))
 }
 
-fn gif_plays(animating: bool, auto_play: bool, pointed_at: bool) -> bool {
-    animating && (auto_play || pointed_at)
+/// `awake`: RustCord is the focused window. By itself a GIF plays with
+/// Discord's setting on and Reduced Motion (High Performance Mode) off; the
+/// one you point at plays either way, as Discord's do.
+fn gif_plays(awake: bool, by_itself: bool, pointed_at: bool) -> bool {
+    awake && (by_itself || pointed_at)
+}
+
+/// A picture Discord was asked to send with all its frames (as a WebP).
+fn asks_for_frames(url: &str) -> bool {
+    let address = url.split('#').next().unwrap_or(url);
+    address.split_once('?').is_some_and(|(_, query)| query.split('&').any(|q| q == "animated=true"))
 }
 
 fn anim_if(url: &str, play: bool) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    if !path.ends_with(".gif") {
+    if !path.ends_with(".gif") && !asks_for_frames(url) {
         return url.to_string();
     }
     let base = url.split('#').next().unwrap_or(url);
@@ -1202,7 +1251,8 @@ fn anim_if(url: &str, play: bool) -> String {
     // animation loads, or when animations are paused. Discord's CDN serves
     // that frame as its own small PNG for avatars, banners, icons and emoji,
     // so the card fills in at once instead of waiting for the whole GIF.
-    let cdn_still = base.starts_with("https://cdn.discordapp.com/")
+    let cdn_still = path.ends_with(".gif")
+        && base.starts_with("https://cdn.discordapp.com/")
         && ["/avatars/", "/banners/", "/icons/", "/emojis/", "/role-icons/", "/guild-tag-badges/"].iter().any(|p| base.contains(p));
     let still = if cdn_still {
         match base.split_once('?') {
@@ -1525,21 +1575,6 @@ pub(super) fn within_width<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R 
     let used = child.min_rect();
     ui.advance_cursor_after_rect(used.with_max_x(used.right().min(room.right())));
     out
-}
-
-/// One line of text whose emoji (custom ones too, as `<:name:id>`) are
-/// pictures, cut with "…" to the room left in `ui`: a label for a reply's
-/// quote.
-pub fn emoji_line(ui: &mut Ui, text: &str, font: FontId, color: Color32, sense: egui::Sense) -> Response {
-    let shown = elide_emoji_line(ui, text, &font, ui.available_width(), true);
-    let chars: Vec<char> = shown.chars().collect();
-    let size = ui.fonts(|f| vec2(text_emoji_layout(f, &chars, &font, true, |_, _, _| {}), f.row_height(&font)));
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    if ui.is_rect_visible(rect) {
-        paint_emoji_line(ui, ui.painter(), rect.left_center(), &shown, font, color, true);
-    }
-    a11y(&resp, egui::WidgetType::Label, chat::emoji_names(text));
-    resp
 }
 
 /// Emoji at `chars[i]`: (char count, Some((ID, animated)) for a custom one).
@@ -2793,194 +2828,6 @@ pub fn paint_styled_name(
     rect
 }
 
-/// What Discord shows under a name in the DM and member lists (its
-/// `ActivityStatus`, read from the web app 2026-11-22): the first activity
-/// (icon + its text), "+N" for more, then "•" and the custom status. When the
-/// custom status has text, the activity shrinks to its icon.
-#[derive(Debug, PartialEq)]
-pub enum SubLine {
-    Status {
-        /// Icon glyph and text of the first activity (not custom status / hang).
-        activity: Option<(&'static str, String)>,
-        /// How many more activities there are.
-        more: usize,
-        /// Custom status: emoji image URL and text.
-        custom: Option<(Option<String>, String)>,
-    },
-    Text(String),
-}
-
-impl SubLine {
-    pub fn of(p: &discord::model::Presence) -> Option<SubLine> {
-        let (activity, more) = Self::first_activity(&p.activities);
-        let custom = p.custom_status().and_then(|cs| {
-            let text = cs.state.as_deref().map(str::trim).unwrap_or_default().to_string();
-            let emoji = cs.emoji.as_ref().and_then(|e| match (e.id, &e.name) {
-                (Some(id), _) => Some(emoji_img(id, e.animated, 32)),
-                (None, Some(n)) => Some(crate::emoji::twemoji_url(n)),
-                _ => None,
-            });
-            (emoji.is_some() || !text.is_empty()).then_some((emoji, text))
-        });
-        (activity.is_some() || custom.is_some()).then_some(SubLine::Status { activity, more, custom })
-    }
-
-    /// The line under your own name in the account panel, like Discord's:
-    /// what you're doing, then your custom status (its emoji's image URL and
-    /// its text). None when you're doing nothing: the panel then shows your
-    /// custom status or "Online" itself.
-    pub fn own(activities: &[discord::model::Activity], emoji: Option<String>, text: &str) -> Option<SubLine> {
-        let (activity, more) = Self::first_activity(activities);
-        let text = text.trim();
-        let custom = (emoji.is_some() || !text.is_empty()).then(|| (emoji, text.to_string()));
-        activity.is_some().then_some(SubLine::Status { activity, more, custom })
-    }
-
-    /// The line with its text cut with "…" to fit `max_w` (Discord's
-    /// `text-overflow: ellipsis`), for where the line has an end: the account
-    /// panel. The room is what `paint` leaves the text beside the line's
-    /// other pieces.
-    pub fn fit(self, ui: &Ui, max_w: f32) -> SubLine {
-        let SubLine::Status { mut activity, more, mut custom } = self else { return self };
-        let font = crate::style::medium(12.0);
-        let piece = |text: &str, font: FontId| ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x) + 4.0;
-        let mut room = max_w;
-        if let Some((glyph, _)) = &activity {
-            if !glyph.is_empty() {
-                room -= 16.0;
-            }
-            if more > 0 {
-                room -= piece(&format!("+{more}"), font.clone());
-            }
-            if custom.is_some() {
-                room -= piece("•", FontId::proportional(12.0));
-            }
-        }
-        if custom.as_ref().is_some_and(|(emoji, _)| emoji.is_some()) {
-            room -= 18.0;
-        }
-        // The custom status's text when it has one (the activity is only its icon then).
-        let text = match (&mut activity, &mut custom) {
-            (_, Some((_, text))) if !text.is_empty() => Some(text),
-            (Some((_, text)), _) => Some(text),
-            _ => None,
-        };
-        if let Some(text) = text {
-            if let std::borrow::Cow::Owned(cut) = elide_text_emoji(ui, text, &font, room) {
-                *text = cut;
-            }
-        }
-        SubLine::Status { activity, more, custom }
-    }
-
-    /// The first activity's icon and text, and how many more there are.
-    fn first_activity(activities: &[discord::model::Activity]) -> (Option<(&'static str, String)>, usize) {
-        // Like Discord: custom status and "hang" aside, and one per app / name.
-        let mut acts: Vec<&discord::model::Activity> = Vec::new();
-        for a in activities.iter().filter(|a| a.kind != 4 && a.kind != 6) {
-            let same = |b: &&discord::model::Activity| (a.application_id.is_some() && a.application_id == b.application_id) || (!a.name.is_empty() && a.name == b.name);
-            if !acts.iter().any(same) {
-                acts.push(a);
-            }
-        }
-        let first = acts.first().map(|a| {
-            let non_empty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
-            let text = match a.kind {
-                2 if a.name == "Spotify" => non_empty(&a.state).map(|s| s.replace("; ", ", ")).unwrap_or_else(|| a.name.clone()),
-                1 => non_empty(&a.details).unwrap_or_else(|| a.name.clone()),
-                _ => a.name.clone(),
-            };
-            (Self::activity_icon(a), text)
-        });
-        (first, acts.len().saturating_sub(1))
-    }
-
-    /// The icon before an activity (Discord's `ActivityStatus`, read from the
-    /// web app 2026-11-23): an app played inside a call (flag 256), or the
-    /// "Conjuring" placeholder, has the apps icon; playing and competing the
-    /// game controller (Rich Presence games too); listening a music note;
-    /// watching and streaming a TV. Anything else has none ("").
-    fn activity_icon(a: &discord::model::Activity) -> &'static str {
-        if a.flags & 256 != 0 || (a.kind == 0 && a.name == "Conjuring" && a.application_id.is_none()) {
-            return icon::APPS;
-        }
-        match a.kind {
-            0 | 5 => icon::GAME_CONTROLLER,
-            2 => icon::MUSIC,
-            1 | 3 => icon::TV,
-            _ => "",
-        }
-    }
-
-    /// Paint it with its left edge at `pos` (vertically centred on `pos.y`).
-    pub fn paint(&self, ui: &Ui, painter: &egui::Painter, pos: egui::Pos2, color: Color32) {
-        // body-xs: 12 px; pieces 4 px apart.
-        let font = crate::style::medium(12.0);
-        match self {
-            SubLine::Status { activity, more, custom } => {
-                let mut x = pos.x;
-                let custom_text = custom.as_ref().is_some_and(|(_, t)| !t.is_empty());
-                if let Some((glyph, text)) = activity {
-                    // Discord draws it 12 px in the "online" green, 4 px before the text.
-                    if !glyph.is_empty() {
-                        painter.text(pos2(x + 6.0, pos.y), Align2::CENTER_CENTER, *glyph, icon_font(12.0), status_color("online"));
-                        x += 16.0;
-                    }
-                    if !custom_text {
-                        x = painter.text(pos2(x, pos.y), Align2::LEFT_CENTER, text, font.clone(), color).right() + 4.0;
-                    }
-                    if *more > 0 {
-                        let c = if custom_text { Color32::from_rgb(0x43, 0xa2, 0x5a) } else { color };
-                        x = painter.text(pos2(x, pos.y), Align2::LEFT_CENTER, format!("+{more}"), font.clone(), c).right() + 4.0;
-                    }
-                    if custom.is_some() {
-                        x = painter.text(pos2(x, pos.y), Align2::LEFT_CENTER, "•", FontId::proportional(12.0), color).right() + 4.0;
-                    }
-                }
-                if let Some((emoji, text)) = custom {
-                    if let Some(url) = emoji {
-                        paint_line_emoji(ui, painter, url, pos2(x + 7.0, pos.y));
-                        x += 18.0;
-                    }
-                    painter.text(pos2(x, pos.y), Align2::LEFT_CENTER, text, font, color);
-                }
-            }
-            SubLine::Text(text) => {
-                painter.text(pos, Align2::LEFT_CENTER, text, font, color);
-            }
-        }
-    }
-}
-
-/// The line as words, for a screen reader: the activity, then the custom
-/// status's text.
-impl std::fmt::Display for SubLine {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            SubLine::Status { activity, custom, .. } => {
-                let activity = activity.as_ref().map_or("", |(_, text)| text.as_str());
-                let custom = custom.as_ref().map_or("", |(_, text)| text.as_str());
-                let between = if activity.is_empty() || custom.is_empty() { "" } else { ", " };
-                write!(f, "{activity}{between}{custom}")
-            }
-            SubLine::Text(text) => f.write_str(text),
-        }
-    }
-}
-
-/// A status line's 14 px emoji centred on `center`, painted by `painter` so
-/// that its clip cuts the picture where the line slides out of it (the
-/// account panel's, on hover) instead of leaving it out.
-pub fn paint_line_emoji(ui: &Ui, painter: &egui::Painter, url: &str, center: egui::Pos2) {
-    let r = Rect::from_center_size(center, vec2(14.0, 14.0));
-    if !painter.clip_rect().intersects(r) {
-        return;
-    }
-    if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), r.size()) {
-        painter.image(texture.id, contained(r, texture.size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    }
-}
-
 /// How wide [`paint_tag_chip`] draws a server tag.
 pub fn tag_chip_width(painter: &egui::Painter, tag: &str, badge: bool) -> f32 {
     let text = painter.layout_no_wrap(tag.to_string(), bold_font(11.0), Color32::PLACEHOLDER).size().x;
@@ -3905,83 +3752,6 @@ mod arabic_text_tests {
 }
 
 #[cfg(test)]
-mod own_sub_line_tests {
-    use super::{icon, SubLine};
-    use discord::model::Activity;
-
-    fn activity(kind: u8, name: &str, state: Option<&str>) -> Activity {
-        Activity { kind, name: name.into(), state: state.map(Into::into), ..Default::default() }
-    }
-
-    /// Like Discord: the account panel's line under your name is what you're
-    /// listening to (a music note and the artists), not your status.
-    #[test]
-    fn what_you_listen_to_is_your_line() {
-        let line = SubLine::own(&[activity(2, "Spotify", Some("David Lee Roth; Steve Vai"))], None, "");
-        assert_eq!(line, Some(SubLine::Status { activity: Some((icon::MUSIC, "David Lee Roth, Steve Vai".into())), more: 0, custom: None }));
-    }
-
-    /// Your custom status follows the activity, as it does in the member
-    /// list: its text without the spaces around it, or its emoji alone.
-    #[test]
-    fn your_custom_status_follows_the_activity() {
-        let doing = [activity(4, "Custom Status", Some("brb")), activity(0, "Project Zomboid", None)];
-        let game = Some((icon::GAME_CONTROLLER, "Project Zomboid".to_string()));
-        assert_eq!(SubLine::own(&doing, None, " brb "), Some(SubLine::Status { activity: game.clone(), more: 0, custom: Some((None, "brb".into())) }));
-        let emoji = Some("https://cdn.discordapp.com/emojis/1.webp".to_string());
-        assert_eq!(SubLine::own(&doing, emoji.clone(), ""), Some(SubLine::Status { activity: game, more: 0, custom: Some((emoji, String::new())) }));
-    }
-
-    /// Doing nothing, the panel keeps its own line (your custom status, or
-    /// "Online"): a custom status alone is no activity.
-    #[test]
-    fn no_activity_no_line() {
-        assert_eq!(SubLine::own(&[], None, ""), None);
-        assert_eq!(SubLine::own(&[activity(4, "Custom Status", Some("brb"))], None, "brb"), None);
-    }
-
-    /// Where the line has an end (the account panel), the text that doesn't
-    /// fit ends in "…", as Discord's does: the activity's, or the custom
-    /// status's when it has text (the activity is only its icon then). A line
-    /// that fits stays as it is.
-    #[test]
-    fn a_long_line_ends_in_an_ellipsis() {
-        use eframe::egui;
-        let ctx = egui::Context::default();
-        crate::style::install_fonts(&ctx);
-        let _ = ctx.run(Default::default(), |_| {});
-        let artists = "David Lee Roth, Steve Vai, Billy Sheehan".to_string();
-        let song = Some((icon::MUSIC, artists.clone()));
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let font = crate::style::medium(12.0);
-                let width = |text: &str| ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE).size().x);
-                let SubLine::Status { activity: Some((_, cut)), .. } = (SubLine::Status { activity: song.clone(), more: 0, custom: None }).fit(ui, 100.0) else { panic!("an activity") };
-                assert!(cut.starts_with("David Lee") && cut.ends_with('…'), "{cut}");
-                // The music note takes 16 px of the 100.
-                assert!(width(&cut) <= 84.5, "{cut}: {}", width(&cut));
-                let whole = SubLine::Status { activity: song.clone(), more: 0, custom: None }.fit(ui, 1000.0);
-                assert_eq!(whole, SubLine::Status { activity: song.clone(), more: 0, custom: None });
-                let status = "be right back, getting something to eat".to_string();
-                let SubLine::Status { activity, custom: Some((None, cut)), .. } = (SubLine::Status { activity: song.clone(), more: 0, custom: Some((None, status)) }).fit(ui, 100.0) else { panic!("a custom status") };
-                assert_eq!(activity, song);
-                assert!(cut.starts_with("be right") && cut.ends_with('…'), "{cut}");
-            });
-        });
-    }
-
-    /// A screen reader hears what the line shows: the activity, then the
-    /// custom status's text.
-    #[test]
-    fn the_line_as_words() {
-        let song = Some((icon::MUSIC, "David Lee Roth".to_string()));
-        assert_eq!(SubLine::Status { activity: song.clone(), more: 0, custom: None }.to_string(), "David Lee Roth");
-        assert_eq!(SubLine::Status { activity: song, more: 0, custom: Some((None, "brb".into())) }.to_string(), "David Lee Roth, brb");
-        assert_eq!(SubLine::Text("3 Members".into()).to_string(), "3 Members");
-    }
-}
-
-#[cfg(test)]
 mod status_ring_tests {
     use eframe::egui::Color32;
 
@@ -4051,7 +3821,7 @@ mod gif_auto_play_tests {
         assert!(gif_plays(true, true, false));
         assert!(!gif_plays(true, false, false));
         assert!(gif_plays(true, false, true));
-        // Another window focused, or Reduced Motion: none, pointer or not.
+        // Another window focused: none, pointer or not.
         for (auto_play, pointed_at) in [(true, false), (true, true), (false, false), (false, true)] {
             assert!(!gif_plays(false, auto_play, pointed_at));
         }
@@ -4062,6 +3832,11 @@ mod gif_auto_play_tests {
         assert_eq!(anim_if("https://example.org/a.gif", false), "https://example.org/a.gif?#still");
         assert_eq!(anim_if("https://cdn.discordapp.com/attachments/1/2/cat.gif?ex=1", false), "https://cdn.discordapp.com/attachments/1/2/cat.gif?ex=1#still");
         assert_eq!(anim_if("https://cdn.discordapp.com/attachments/1/2/cat.png", false), "https://cdn.discordapp.com/attachments/1/2/cat.png");
+        // Nor another moving picture; one Discord wasn't asked to send moving is left alone.
+        let webp = "https://media.discordapp.net/attachments/1/2/cat.webp?ex=1&animated=true&width=400&height=300";
+        assert_eq!(anim_if(webp, false), format!("{webp}#still"));
+        assert_eq!(anim_if("https://media.discordapp.net/attachments/1/2/cat.webp?ex=1&width=400", true), "https://media.discordapp.net/attachments/1/2/cat.webp?ex=1&width=400");
+        assert_eq!(anim_if("https://example.org/a.png?q=animated=true", true), "https://example.org/a.png?q=animated=true");
     }
 }
 

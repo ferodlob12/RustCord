@@ -900,7 +900,7 @@ impl RustCord {
 
     /// Change one of your Discord settings that only exists in Discord's newer
     /// settings store (`path`: its field numbers; see `settings_proto`).
-    pub(super) fn set_proto(&mut self, path: &[u64], leaf: Leaf) {
+    pub(crate) fn set_proto(&mut self, path: &[u64], leaf: Leaf) {
         match self.account_proto.set(path, leaf) {
             Ok(patch) => {
                 self.apply_proto_settings();
@@ -911,7 +911,7 @@ impl RustCord {
     }
 
     /// Have your Discord settings arrived (so a switch shows the real value)?
-    fn proto_ready(&self) -> bool {
+    pub(crate) fn proto_ready(&self) -> bool {
         self.demo || !self.account_proto.is_empty()
     }
 
@@ -1045,7 +1045,7 @@ impl RustCord {
         // (And the soundboard picker Entrance Sounds opens.)
         // (And a plugin's window on Rencord Plugins.)
         let plugins = self.settings_tab == SettingsTab::Plugins;
-        let dialog = super::connections::dialog_open(ctx) || self.shortcuts_open || profile_popup || self.invites.window.is_some() || self.soundboard_open() || (plugins && self.plugin_search.window.is_some()) || self.team_desk.confirm || self.restoring.is_some();
+        let dialog = super::connections::dialog_open(ctx) || self.shortcuts_open || profile_popup || self.invites.window.is_some() || self.soundboard_open() || (plugins && self.plugin_search.window.is_some()) || self.team_desk.confirm || self.restoring.is_some() || super::standing::window_open(ctx);
         let picker = self.soundboard_open();
         // An open drop-down or popover takes Escape first, as in Server Settings.
         let popup = ctx.memory(|m| m.any_popup_open());
@@ -2151,7 +2151,7 @@ impl RustCord {
             self.prefs.desktop_notifications = v;
             self.save_prefs();
             if v {
-                crate::tray::notify(crate::tray::Notification { title: "RustCord".into(), text: crate::i18n::tr("Notifications are on.").into(), avatar: None, target: None });
+                crate::tray::notify(crate::tray::Notification { title: "RustCord".into(), text: crate::i18n::tr("Notifications are on.").into(), ..Default::default() });
             }
         }
         // (Discord's desktop app offers it on Windows only.)
@@ -3215,6 +3215,7 @@ impl RustCord {
         }
 
         section(ui, t, 3, "Reduced Motion");
+        self.animations_off_notice(ui, t);
         let about = "Reduce the amount and intensity of animations, hover effects and other moving effects. Stops GIFs, animated emoji, avatars and other animations.";
         if self.prefs.reduced_motion_sync {
             // Windows decides: shown, not changeable.
@@ -3251,9 +3252,6 @@ impl RustCord {
             self.save_prefs();
         }
         if ready {
-            if super::high_performance() {
-                ui.label(RichText::new(crate::i18n::tr("High Performance Mode pauses GIFs and emoji. Stickers can only play on hover.")).color(t.text_muted));
-            }
             self.discord_toggle(ui, t, "gif_auto_play", "Play GIFs when RustCord is focused", "When off, GIFs play only on hover.", false, self.prefs.gif_auto_play);
             self.discord_toggle(ui, t, "animate_emoji", "Play animated emojis", "Applies to messages, reactions and the emoji picker.", false, self.prefs.animate_emoji);
             subheading(ui, t, "Play sticker animations");
@@ -4280,7 +4278,7 @@ impl RustCord {
         } else if combo.is_some() && self.voice_ui.prefs.toggle_is_push_to_talk(which) {
             note(ui, t, "Push to Talk uses this key, so this shortcut is off.");
         } else if combo.is_some_and(|(key, mods)| mods == 0 && crate::hotkey::types_text(key)) {
-            note(ui, t, "This key types too: the shortcut answers whenever you press it in another app.");
+            note(ui, t, "This key types too: the shortcut also answers while you write.");
         }
         if let Some(c) = set {
             self.voice_ui.prefs.set_toggle_key(which, c);
@@ -4596,8 +4594,8 @@ impl RustCord {
             }
         });
         ui.add_space(6.0);
-        match self.voice_ui.mic_test.as_ref().and_then(|m| m.error()) {
-            Some(e) => ui.label(RichText::new(e).size(13.0).color(t.danger)),
+        match self.voice_ui.mic_test.as_ref().and_then(|m| m.problem()) {
+            Some(problem) => ui.label(RichText::new(super::mic_notice::test_text(problem)).size(13.0).color(t.danger)),
             // (With automatic sensitivity, speech decides what is sent, not the level.)
             None if auto => ui.label(RichText::new(crate::i18n::tr("Say something: RustCord plays your voice back the way others hear it.")).size(13.0).color(t.text_muted)),
             None => ui.label(RichText::new(crate::i18n::tr("Say something: RustCord plays your voice back the way others hear it. The bright part of the meter is what gets sent.")).size(13.0).color(t.text_muted)),

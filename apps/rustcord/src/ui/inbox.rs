@@ -507,7 +507,7 @@ impl RustCord {
             card.loaded = true;
             match result {
                 Ok(v) => {
-                    let mut msgs: Vec<Message> = serde_json::from_value(v).unwrap_or_default();
+                    let mut msgs: Vec<Message> = discord::model::read_list(&v).unwrap_or_default();
                     msgs.retain(|m| m.id > card.oldest_read && m.id <= card.newest);
                     msgs.sort_by_key(|m| m.id);
                     card.messages = msgs;
@@ -538,7 +538,7 @@ impl RustCord {
             let text = self.readable_mentions(guild, s.channel_id, &m.content);
             let body = if text.trim().is_empty() { crate::i18n::tr("Sent an attachment").to_string() } else { format!("{who}: {text}") };
             let target = crate::tray::NotificationTarget { account: self.account, guild, channel: s.channel_id };
-            crate::tray::notify(crate::tray::Notification { title: crate::i18n::tr("⏰ Reminder Due").to_string(), text: body, avatar: None, target: Some(target) });
+            crate::tray::notify(crate::tray::Notification { title: crate::i18n::tr("⏰ Reminder Due").to_string(), text: body, target: Some(target), ..Default::default() });
         }
         if let Some(w) = wait {
             self.ctx.request_repaint_after(w.min(std::time::Duration::from_secs(3600)) + std::time::Duration::from_millis(50));
@@ -604,12 +604,9 @@ impl RustCord {
             return;
         }
         if !private {
-            let unread = self.store.is_unread(ch) || (c.kind == channel_kind::GUILD_FORUM || c.kind == channel_kind::GUILD_MEDIA) && c.last_message_id.is_some_and(|l| self.store.read_states.get(&ch).and_then(|r| r.last_read).is_none_or(|r| l > r));
-            if !unread && mentions == 0 {
-                return;
-            }
-            // A channel whose unread badge is off (notifications: nothing) shows only with mentions.
-            if mentions == 0 && self.store.notify_level_for(ch) == 2 && !self.store.is_unread(ch) {
+            // (A forum that notifies you of nothing shows only with mentions.)
+            let quiet = channel_kind::is_forum(c.kind) && self.store.notify_level_for(ch) == 2;
+            if mentions == 0 && (quiet || !self.store.is_unread(ch)) {
                 return;
             }
             let perms = self.store.channel_perms(c).unwrap_or(u64::MAX);
@@ -666,7 +663,7 @@ impl RustCord {
     fn unread_mark_read(&mut self, index: usize) {
         let Some(card) = self.inbox.as_mut().and_then(|ib| ib.unreads.as_mut()).filter(|c| index < c.len()).map(|c| c.remove(index)) else { return };
         let ch = card.channel;
-        self.mark_channel_read(ch);
+        self.mark_read_from_menu(ch);
         if let Some(ib) = self.inbox.as_mut() {
             ib.undo.push((card, index));
         }
@@ -716,7 +713,7 @@ impl RustCord {
             } else {
                 let cards = self.unread_cards();
                 if let Some(c) = cards.first() {
-                    self.mark_channel_read(c.channel);
+                    self.mark_read_from_menu(c.channel);
                 }
             }
         }
@@ -913,23 +910,26 @@ impl RustCord {
                 Do::SendNow(id) => self.api(&format!("{SCHEDULED_SEND}{id}"), Method::POST, format!("/users/@me/scheduled-messages/{id}/send"), None),
                 Do::CancelScheduled(id) => self.api(&format!("{SCHEDULED_DELETE}{id}"), Method::DELETE, format!("/users/@me/scheduled-messages/{id}"), None),
                 Do::EditScheduled(id) => {
-                    let text = self.inbox.as_ref().and_then(|ib| ib.scheduled.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|s| s.id == id)).map(|s| s.message.content.clone());
+                    let text = self.inbox.as_ref().and_then(|ib| ib.scheduled.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|s| s.id == id)).map(|s| {
+                        // (A silent one shows the word that makes it so, to be kept or taken out.)
+                        let silent = if s.flags & discord::model::SILENT_MESSAGE != 0 { "@silent " } else { "" };
+                        format!("{silent}{}", s.message.content)
+                    });
                     if let (Some(ib), Some(text)) = (self.inbox.as_mut(), text) {
                         ib.editing = Some(id);
                         ctx.data_mut(|d| d.insert_temp(edit_text_id(id), text));
                     }
                 }
                 Do::SaveScheduled(id, text) => {
-                    let flags = self.inbox.as_ref().and_then(|ib| ib.scheduled.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|s| s.id == id)).map_or(0, |s| s.flags);
+                    let before = self.inbox.as_ref().and_then(|ib| ib.scheduled.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|s| s.id == id)).map(|s| (s.channel, s.flags));
                     if let Some(ib) = self.inbox.as_mut() {
                         ib.editing = None;
                     }
-                    let ch = self.inbox.as_ref().and_then(|ib| ib.scheduled.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|s| s.id == id)).map(|s| s.channel);
-                    let content = ch.map(|ch| {
-                        let c = self.expand_shortcodes(&text, ch);
-                        self.resolve_mentions(&c, ch)
-                    });
-                    self.api(&format!("{SCHEDULED_EDIT}{id}"), Method::PATCH, format!("/users/@me/scheduled-messages/{id}"), Some(json!({ "content": content.unwrap_or(text), "flags": flags })));
+                    let content = before.map_or(text.clone(), |(ch, _)| self.outgoing_text(&text, ch));
+                    // (Whether it's silent is what the new text says.)
+                    let (content, silent) = discord::model::message_text(&content);
+                    let flags = before.map_or(0, |(_, flags)| flags) & !discord::model::SILENT_MESSAGE | silent;
+                    self.api(&format!("{SCHEDULED_EDIT}{id}"), Method::PATCH, format!("/users/@me/scheduled-messages/{id}"), Some(json!({ "content": content, "flags": flags })));
                 }
                 Do::CancelEdit => {
                     if let Some(ib) = self.inbox.as_mut() {

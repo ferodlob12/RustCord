@@ -46,6 +46,8 @@ const G_APPLIED: u64 = 30;
 const C_VEN_CAT: u64 = 21;
 const C_VEN_CHAT: u64 = 22;
 const C_THEMES: u64 = 23;
+/// An announcement channel ("Follow" in its header).
+const C_VEN_NEWS: u64 = 26;
 const C_MOD_ONLY: u64 = 24;
 /// A voice channel you see but can't join.
 const C_STAFF_VOICE: u64 = 25;
@@ -55,6 +57,11 @@ const DM_GROUP: u64 = 31;
 const DM_CLIPPY: u64 = 32;
 const DM_SYSTEM: u64 = 33;
 const DM_REQUEST: u64 = 34;
+
+/// What only a search finds: a thread of #general archived long ago, and the
+/// DM with Gopher, which you've closed (`OpenDm` answers with this id).
+const T_LIFETIMES: u64 = 45;
+const DM_GOPHER: u64 = 3000 + SUGGESTED;
 
 fn iso(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(ms as i64)
@@ -233,8 +240,8 @@ fn reaction_event(name: &str, channel: Id, msg: Id, user: u64, emoji: &str) -> (
 
 fn guild_of(channel: u64) -> Option<u64> {
     match channel {
-        11..=16 => Some(G_RUST),
-        21..=24 => Some(G_VEN),
+        11..=19 | T_LIFETIMES => Some(G_RUST),
+        21..=24 | C_VEN_NEWS => Some(G_VEN),
         _ => None,
     }
 }
@@ -250,10 +257,11 @@ fn demo_applications() -> Value {
     }])
 }
 
-/// Discord's default soundboard sounds (GET /soundboard-default-sounds).
+/// Discord's own soundboard sounds (GET /soundboard-sounds/catalog).
 fn default_sounds() -> Value {
     let sound = |id: u64, name: &str, emoji: &str| json!({ "sound_id": id.to_string(), "name": name, "volume": 1.0, "emoji_id": null, "emoji_name": emoji, "available": true });
-    json!([sound(1, "quack", "🦆"), sound(2, "airhorn", "🔊"), sound(3, "cricket", "🦗"), sound(4, "golf clap", "⛳"), sound(5, "sad horn", "🎺"), sound(6, "ba dum tss", "🥁")])
+    let all = [sound(1, "quack", "🦆"), sound(2, "airhorn", "🔊"), sound(3, "cricket", "🦗"), sound(4, "golf clap", "⛳"), sound(5, "sad horn", "🎺"), sound(6, "ba dum tss", "🥁")];
+    json!({ "default_sounds": all, "premium_sounds": [] })
 }
 
 /// A server's soundboard (SOUNDBOARD_SOUNDS, the answer to gateway op 31).
@@ -396,6 +404,44 @@ fn scripted_message(id: u64, channel: u64, author: u64, content: &str) -> Value 
         let (sid, format, name) = (parts.next().unwrap_or("0"), parts.next().unwrap_or("1"), parts.next().unwrap_or(""));
         let mut v = message(id, channel, author, "");
         v["sticker_items"] = json!([{ "id": sid, "name": name, "format_type": format.parse::<u8>().unwrap_or(1) }]);
+        return v;
+    }
+    if let Some(which) = content.strip_prefix("[[notice:").and_then(|r| r.strip_suffix("]]")) {
+        // Discord's notices in its official DM, as its API delivers them.
+        let violation = crate::ui::standing::demo_violation().to_string();
+        let at = |days: i64| format!("{}.061131", crate::app::now_ms() as i64 / 1000 - days * 86_400);
+        let (kind, fields): (&str, Vec<(&str, String)>) = match which {
+            "policy" => ("safety_policy_notice", vec![("client_version_message", "Update your app to see this.".into()), ("classification_id", violation), ("incident_time", at(5))]),
+            "danger" => (
+                "safety_system_notification",
+                vec![
+                    ("client_version_message", "Update your app to see this.".into()),
+                    ("header", "Your account can't send friend requests for now".into()),
+                    ("body", "Other people reported your friend requests as spam.\n\nYou can send them again in 7 days.".into()),
+                    ("icon_type", "danger".into()),
+                    ("theme", "danger".into()),
+                    ("timestamp", at(1)),
+                    ("ctas", "policy_violation_detail,learn_more_link".into()),
+                    ("learn_more_link", "https://discord.com/guidelines".into()),
+                    ("classification_id", violation),
+                ],
+            ),
+            _ => (
+                "safety_system_notification",
+                vec![
+                    ("client_version_message", "Update your app to see this.".into()),
+                    ("header", "Important message from Discord regarding your account".into()),
+                    ("body", "We looked at your request for a review and took back what we did. Your account is back in good standing.".into()),
+                    ("icon_type", "default".into()),
+                    ("theme", "default".into()),
+                    ("timestamp", at(0)),
+                    ("ctas", "learn_more_link".into()),
+                    ("learn_more_link", "https://discord.com/safety".into()),
+                ],
+            ),
+        };
+        let mut v = message(id, channel, author, "");
+        v["embeds"] = json!([{ "type": kind, "fields": fields.into_iter().map(|(name, value)| json!({ "name": name, "value": value, "inline": false })).collect::<Vec<_>>() }]);
         return v;
     }
     if let Some(which) = content.strip_prefix("[[embed:").and_then(|r| r.strip_suffix("]]")) {
@@ -688,7 +734,15 @@ fn scripted_message(id: u64, channel: u64, author: u64, content: &str) -> Value 
     if let Some(rest) = content.strip_prefix("[[fwd]]") {
         let mut v = message(id, channel, author, "");
         v["message_reference"] = json!({ "type": 1, "channel_id": C_GENERAL.to_string(), "guild_id": G_RUST.to_string(), "message_id": "1" });
-        v["message_snapshots"] = json!([{ "message": { "content": rest.trim(), "timestamp": iso(crate::app::now_ms() - 3_600_000), "attachments": [] } }]);
+        // `[[fwd]] [[embed:rich]]`: a forward of that message, with all it holds.
+        let sent = message(1, C_GENERAL, author, rest.trim());
+        let mut held = json!({ "timestamp": iso(crate::app::now_ms() - 3_600_000) });
+        for part in ["type", "content", "attachments", "embeds", "components", "sticker_items", "flags"] {
+            if let Some(value) = sent.get(part) {
+                held[part] = value.clone();
+            }
+        }
+        v["message_snapshots"] = json!([{ "message": held }]);
         return v;
     }
     let guild = guild_of(channel);
@@ -861,12 +915,13 @@ fn demo_ready() -> Value {
                     "status": 2, "privacy_level": 2, "entity_type": 3, "entity_metadata": { "location": "#plugins" },
                 }],
                 // A Community server (Discord's house badge before its name).
-                "features": ["COMMUNITY"],
+                "features": ["COMMUNITY", "NEWS"],
                 "roles": roles_json(G_VEN),
                 "channels": [
                     chan(C_VEN_CAT, 4, "Chat", None, 0),
                     chan(C_VEN_CHAT, 0, "chat", Some(C_VEN_CAT), 0),
                     chan(C_THEMES, 0, "themes", Some(C_VEN_CAT), 1),
+                    chan(C_VEN_NEWS, 5, "announcements", Some(C_VEN_CAT), 2),
                     mod_only,
                     staff_voice,
                 ],
@@ -891,6 +946,8 @@ fn demo_ready() -> Value {
         "read_state": [
             { "id": C_RENCORD.to_string(), "last_message_id": "1", "mention_count": 2 },
             { "id": DM_GROUP.to_string(), "last_message_id": "1", "mention_count": 1 },
+            // (Between #ideas' two posts: one of them is new.)
+            { "id": C_IDEAS.to_string(), "last_message_id": Id::from_timestamp_ms(history_now() - 5_400_000).to_string(), "mention_count": 0 },
         ],
         "presences": [
             { "user": { "id": FERRIS.to_string() }, "status": "online", "activities": [
@@ -904,6 +961,11 @@ fn demo_ready() -> Value {
             { "id": CLIPPY.to_string(), "type": 1, "user": user(CLIPPY) },
             { "id": CORRO.to_string(), "type": 3, "user": user(CORRO) },
             { "id": BLOCKED.to_string(), "type": 2, "user": user(BLOCKED) },
+            // Two of Discord's "Other requests".
+            { "id": "900000000000000601", "type": 3, "is_spam_request": true, "since": "2026-12-26T09:00:00+00:00",
+              "user": { "id": "900000000000000601", "username": "free.nitro.4u", "global_name": "FREE NITRO" } },
+            { "id": "900000000000000602", "type": 3, "user_ignored": true, "since": "2026-12-20T09:00:00+00:00",
+              "user": { "id": "900000000000000602", "username": "semicolon.fan", "global_name": "Semicolon Fan" } },
         ],
         "friend_suggestion_count": 1,
         "sessions": [{ "session_id": "all", "status": "online" }],
@@ -994,6 +1056,23 @@ fn blank_ready() -> Value {
 }
 
 /// The blank account's member list: you, online.
+/// Members the demo's list doesn't show, as most aren't in a big server:
+/// found by their name, or by their ID.
+fn unseen_members() -> Vec<Value> {
+    let member = |(id, username, name, nick): (u64, &str, &str, Option<&str>)| {
+        json!({
+            "user": { "id": id.to_string(), "username": username, "global_name": name, "avatar": null, "discriminator": "0" },
+            "nick": nick, "roles": [], "joined_at": "2026-02-03T10:00:00+00:00",
+        })
+    };
+    let all = [
+        (900000000000000555, "lars_holm", "Lars Holm", None),
+        (900000000000000556, "larissa.v", "Larissa", Some("Lari from the borrow checker")),
+        (900000000000000557, "nightowl", "Night Owl", None),
+    ];
+    all.map(member).to_vec()
+}
+
 fn blank_member_list(guild: u64) -> Value {
     let me = json!({ "member": { "user": blank_me(), "roles": [], "presence": { "user": { "id": ME.to_string() }, "status": "online", "activities": [] } } });
     json!({
@@ -1172,6 +1251,16 @@ fn script(channel: u64) -> &'static [(u64, &'static str)] {
         ],
         DM_SYSTEM => &[
             (SYSTEM, "**Welcome to Discord!** This is where official notifications about your account show up."),
+            (SYSTEM, "[[notice:policy]]"),
+            (SYSTEM, "[[notice:danger]]"),
+            (SYSTEM, "[[notice:account]]"),
+        ],
+        T_LIFETIMES => &[
+            (CLIPPY, "why does my crab need a lifetime?"),
+            (CORRO, "because the beach it sits on might go away first 🦀"),
+        ],
+        DM_GOPHER => &[
+            (SUGGESTED, "the crab goes after the semicolon, right?"),
         ],
         _ => &[],
     }
@@ -1230,9 +1319,9 @@ fn hangout_voice() -> Value {
 }
 
 const MESSAGE_GAP_MS: u64 = 170_000;
+/// The fake history comes in blocks of this many (see [`history`]).
 const PAGE: u64 = 50;
 
-/// A newest-first page of fake history, ending before `before`.
 /// When the demo's history ends: fixed for the session, so a page asked for
 /// later (a jump's, the ones after it) has the same messages as earlier ones.
 fn history_now() -> u64 {
@@ -1260,34 +1349,54 @@ fn forum_posts() -> Value {
     json!({ "threads": threads, "first_messages": firsts, "has_more": false })
 }
 
-/// A channel's whole scripted history, newest first (the newest page, then
-/// each older one until there are no more).
+/// The channels Discord would send along with a search's results: the ones
+/// nothing else told you about.
+fn found_channels(hits: &[Message]) -> Vec<discord::model::Channel> {
+    let archived = json!({
+        "id": T_LIFETIMES.to_string(), "type": 11, "name": "old lifetime questions", "guild_id": G_RUST.to_string(), "parent_id": C_GENERAL.to_string(),
+        "owner_id": CLIPPY.to_string(), "message_count": 2,
+        "thread_metadata": { "archived": true, "archive_timestamp": iso(history_now()), "auto_archive_duration": 1440, "locked": false },
+    });
+    let closed = json!({ "id": DM_GOPHER.to_string(), "type": 1, "recipients": [user(SUGGESTED)] });
+    [archived, closed]
+        .iter()
+        .filter_map(|v| discord::model::Channel::deserialize(v).ok())
+        .filter(|c| hits.iter().any(|m| m.channel_id == c.id))
+        .collect()
+}
+
+/// A channel's whole scripted history, newest first (the newest block, then
+/// each older one until one isn't full).
 fn history_chain(channel: u64) -> Vec<Value> {
     let mut all = history(channel, None);
-    while let Some(oldest) = all.last().and_then(|m| m["id"].as_str()?.parse::<u64>().ok()) {
+    let mut block = all.len();
+    while let Some(oldest) = all.last().and_then(|m| m["id"].as_str()?.parse::<u64>().ok()).filter(|_| block >= PAGE as usize) {
         let older = history(channel, Some(oldest));
-        if older.is_empty() {
-            break;
-        }
+        block = older.len();
         all.extend(older);
     }
     all
 }
 
-/// The page Discord would send for a jump to `target` (30 around it) or for
-/// what comes after `after` (the 50 oldest newer ones), newest first.
-fn history_page(channel: u64, around: Option<u64>, after: Option<u64>) -> Vec<Value> {
+/// The page Discord would send, newest first: `size` of the newest messages,
+/// of the ones before or after a message, or around one.
+fn history_page(channel: u64, page: crate::store::Page, size: usize) -> Vec<Value> {
+    use crate::store::Page;
     let chain = history_chain(channel);
     let id = |m: &Value| m["id"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    if let Some(target) = around {
-        let at = chain.iter().position(|m| id(m) <= target).unwrap_or(chain.len());
-        return chain[at.saturating_sub(14)..(at + 16).min(chain.len())].to_vec();
-    }
-    let newer: Vec<Value> = chain.into_iter().filter(|m| after.is_some_and(|a| id(m) > a)).collect();
-    let n = newer.len();
-    newer[n.saturating_sub(PAGE as usize)..].to_vec()
+    let end = chain.len();
+    // (How many are newer than `m`, or that one too.)
+    let newer = |m: Id| chain.partition_point(|v| id(v) > m.0);
+    let from = match page {
+        Page::Latest => 0,
+        Page::Before(m) => chain.partition_point(|v| id(v) >= m.0),
+        Page::After(m) => return chain[newer(m).saturating_sub(size)..newer(m)].to_vec(),
+        Page::Around(m) => newer(m).saturating_sub(size / 2 - 1),
+    };
+    chain[from..(from + size).min(end)].to_vec()
 }
 
+/// A block of fake history, newest first, ending before `before`.
 fn history(channel: u64, before: Option<u64>) -> Vec<Value> {
     if let Some(v) = big::history(channel, before) {
         return v;
@@ -1515,6 +1624,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 em.emit(Event::Settings(demo_settings()));
                 em.emit(Event::Gateway(GatewayEvent::Connected));
                 dispatch(&em, "READY", ready());
+                dispatch(&em, "THREAD_LIST_SYNC", json!({ "guild_id": G_RUST.to_string(), "threads": forum_posts()["threads"], "members": [] }));
                 if !started {
                     started = true;
                     tokio::spawn(live_script(em.clone(), ids.clone(), state.clone()));
@@ -1525,27 +1635,18 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 }
             }
             Command::LoadCachedMessages { .. } => {}
-            Command::FetchMessages { channel, page } => {
-                use crate::store::Page;
-                let before = match page {
-                    Page::Before(b) => Some(b),
-                    _ => None,
-                };
+            Command::FetchMessages { channel, page, size } => {
                 let (em, state) = (em.clone(), state.clone());
                 // (Dev aid: RUSTCORD_DEMO_HISTORY_MS slows older pages down, to
                 // watch the stand-in messages while they load.)
-                let wait = if before.is_some() { crate::diagnostics::dev_var("RUSTCORD_DEMO_HISTORY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(150) } else { 150 };
+                let older = matches!(page, crate::store::Page::Before(_));
+                let wait = if older { crate::diagnostics::dev_var("RUSTCORD_DEMO_HISTORY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(150) } else { 150 };
                 tokio::spawn(async move {
                     sleep(Duration::from_millis(wait)).await;
-                    let found = match page {
-                        _ if blank() => Vec::new(),
-                        Page::Around(m) => history_page(channel.0, Some(m.0), None),
-                        Page::After(a) => history_page(channel.0, None, Some(a.0)),
-                        _ => history(channel.0, before.map(|b| b.0)),
-                    };
+                    let found = if blank() { Vec::new() } else { history_page(channel.0, page, size) };
                     found.iter().for_each(|v| state.remember(v));
                     let msgs: Vec<Message> = found.iter().filter_map(|v| Message::deserialize(v).ok()).collect();
-                    em.emit(Event::Messages { channel, page, result: Ok(msgs) });
+                    em.emit(Event::Messages { channel, page, size, result: Ok(msgs) });
                 });
             }
             Command::FetchBytes(url) if url.starts_with("https://cdn.discordapp.com/soundboard-sounds/") => {
@@ -1646,7 +1747,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     }
                 });
             }
-            Command::Edit { channel, id, content } => {
+            Command::Edit { channel, id, content, .. } => {
                 dispatch(&em, "MESSAGE_UPDATE", json!({
                     "id": id.to_string(), "channel_id": channel.to_string(),
                     "guild_id": guild_of(channel.0).map(|g| g.to_string()),
@@ -1675,7 +1776,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 }));
                 dispatch(&em, "CHANNEL_PINS_UPDATE", json!({ "channel_id": channel.to_string(), "last_pin_timestamp": iso(crate::app::now_ms()) }));
             }
-            Command::FetchProfile { user, guild } => {
+            Command::FetchProfile { user, guild, .. } => {
                 let em = em.clone();
                 tokio::spawn(async move {
                     sleep(Duration::from_millis(200)).await;
@@ -1711,20 +1812,28 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             Command::Search { query, filters, channel, guild, dms } => {
                 // Honour the gallery's channel and media filters before paging.
                 let q = filters.content.to_lowercase();
-                let mut hits: Vec<Message> = state
-                    .messages
-                    .lock()
-                    .map(|m| m.values().filter(|v| v["content"].as_str().is_some_and(|c| c.to_lowercase().contains(&q))).cloned().collect::<Vec<_>>())
-                    .unwrap_or_default()
-                    .iter()
+                let mut known = state.messages.lock().map(|m| m.clone()).unwrap_or_default();
+                for v in [T_LIFETIMES, DM_GOPHER].into_iter().flat_map(|c| history(c, None)) {
+                    known.insert(v["id"].as_str().and_then(|id| id.parse().ok()).unwrap_or(0), v);
+                }
+                let mut hits: Vec<Message> = known
+                    .values()
+                    .filter(|v| v["content"].as_str().is_some_and(|c| c.to_lowercase().contains(&q)))
                     .filter_map(|v| Message::deserialize(v).ok())
-                    .filter(|m| guild.is_some() || dms || m.channel_id == channel)
+                    .filter(|m| match guild {
+                        Some(g) => guild_of(m.channel_id.0) == Some(g.0),
+                        None if dms => guild_of(m.channel_id.0).is_none(),
+                        None => m.channel_id == channel,
+                    })
                     .filter(|m| filters.channel_id.is_empty() || filters.channel_id.contains(&m.channel_id))
                     .filter(|m| filters.has.iter().all(|kind| match kind.as_str() {
                         "image" => m.attachments.iter().any(|a| a.is_image()) || m.embeds.iter().any(|e| e.image.is_some() || e.kind.as_deref() == Some("image")),
                         "video" => m.attachments.iter().any(|a| crate::video_player::is_video(&a.filename, a.content_type.as_deref())) || m.embeds.iter().any(|e| e.video.is_some()),
                         "link" => m.content.contains("https://") || m.content.contains("http://"),
                         "file" => !m.attachments.is_empty(),
+                        "embed" => !m.embeds.is_empty(),
+                        "sticker" => !m.sticker_items.is_empty(),
+                        "poll" => m.poll.is_some(),
                         _ => true,
                     }))
                     .filter(|m| filters.author_id.is_empty() || filters.author_id.contains(&m.author.id))
@@ -1736,10 +1845,23 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 }
                 let total = hits.len() as u64;
                 let page: Vec<Message> = hits.into_iter().skip(filters.offset as usize).take(discord::http::SEARCH_PAGE as usize).collect();
-                em.emit(Event::Search { query, filters, result: Ok((total, page)) });
+                let channels = found_channels(&page);
+                em.emit(Event::Search { place: crate::backend::search_place(guild, channel, dms), query, filters, result: Ok((total, page)), channels });
+            }
+            Command::SearchMembers { guild, query, limit } if !blank() => {
+                let named = |m: &&Value| [&m["user"]["username"], &m["user"]["global_name"], &m["nick"]].iter().any(|n| n.as_str().is_some_and(|n| n.to_lowercase().starts_with(&query.to_lowercase())));
+                let found: Vec<Value> = unseen_members().iter().filter(named).take(limit.into()).cloned().collect();
+                dispatch(&em, "GUILD_MEMBERS_CHUNK", json!({ "guild_id": guild.to_string(), "members": found, "chunk_index": 0, "chunk_count": 1 }));
+            }
+            Command::RequestMembers { guild, users, .. } if !blank() => {
+                let (found, gone): (Vec<_>, Vec<_>) = users.iter().map(|id| (id, unseen_members().into_iter().find(|m| m["user"]["id"] == id.to_string()))).partition(|(_, m)| m.is_some());
+                let found: Vec<Value> = found.into_iter().filter_map(|(_, m)| m).collect();
+                // (The members the list shows are left out: they're known.)
+                let gone: Vec<String> = gone.into_iter().map(|(id, _)| id.to_string()).filter(|id| id.len() >= 17).collect();
+                dispatch(&em, "GUILD_MEMBERS_CHUNK", json!({ "guild_id": guild.to_string(), "members": found, "not_found": gone, "chunk_index": 0, "chunk_count": 1 }));
             }
             Command::RequestMembers { .. } | Command::SearchMembers { .. } => {}
-            Command::StreamCreate { .. } | Command::StreamWatch(_) | Command::StreamDelete(_) | Command::StreamSetPaused { .. } => {}
+            Command::StreamCreate { .. } | Command::StreamWatch(_) | Command::StreamDelete(_) | Command::StreamSetPaused { .. } | Command::StreamStills { .. } => {}
             Command::GoLiveConnect { .. } | Command::WatchConnect { .. } => {}
             Command::MemberRole { .. }
             | Command::EditChannel { .. }
@@ -1829,7 +1951,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     em.emit(Event::GiftClaimed { code, result });
                 });
             }
-            Command::CreateInvite { channel, .. } => em.emit(Event::Invite { channel, result: Ok("https://discord.gg/rustcord-demo".into()) }),
+            Command::CreateInvite { channel, to, .. } => em.emit(Event::Invite { channel, to, result: Ok("https://discord.gg/rustcord-demo".into()) }),
             Command::SendInvite { user, .. } => em.emit(Event::InviteSent { user, result: Ok(()) }),
             Command::Ignore { user, on, .. } => em.emit(Event::Ignored { user, on, result: Ok(()) }),
             Command::Block { tag, .. } => em.emit(Event::Api { tag, result: Ok(Value::Null) }),
@@ -2008,6 +2130,18 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 let active = path.contains("archived=false");
                 em.emit(Event::Api { tag, result: Ok(if active { forum_posts() } else { json!({ "threads": [], "first_messages": [], "has_more": false }) }) });
             }
+            // Following a thread, or not any more: answered, and echoed by the "gateway".
+            Command::Api { tag, method, path, body: None } if path.contains("/thread-members/@me?") => {
+                let id = path.trim_start_matches("/channels/").split('/').next().unwrap_or_default();
+                let mut change = json!({ "id": id, "guild_id": G_RUST.to_string(), "member_count": 1 });
+                if method == reqwest::Method::DELETE {
+                    change["removed_member_ids"] = json!([ME.to_string()]);
+                } else {
+                    change["added_members"] = json!([{ "id": id, "user_id": ME.to_string(), "flags": 1 }]);
+                }
+                em.emit(Event::Api { tag, result: Ok(Value::Null) });
+                dispatch(&em, "THREAD_MEMBERS_UPDATE", change);
+            }
             // One message waiting in the scheduler (tomorrow at 1 PM).
             Command::Api { tag, path, body: None, .. } if path == "/users/@me/scheduled-messages" => {
                 let at = (chrono::Local::now().date_naive() + chrono::Duration::days(1)).and_hms_opt(13, 0, 0).and_then(|n| n.and_local_timezone(chrono::Local).earliest()).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
@@ -2040,6 +2174,10 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 });
                 sleep(Duration::from_millis(300)).await;
                 em.emit(Event::Api { tag, result: roles.map_err(|e| e.to_string()) });
+            }
+            Command::Api { tag, path, body: None, .. } if path.starts_with(&format!("/guilds/{G_RUST}/roles/")) && path.ends_with("/member-ids") => {
+                sleep(Duration::from_millis(400)).await;
+                em.emit(Event::Api { tag, result: Ok(json!([FERRIS.to_string()])) });
             }
             Command::Api { tag, path, .. } if path == format!("/guilds/{G_RUST}/roles/member-counts") => {
                 em.emit(Event::Api { tag, result: Ok(json!({ "17": 1, "18": 1, "19": 1, "40": 1 })) });
@@ -2086,11 +2224,28 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             }
             Command::Api { tag, path, .. } if path.starts_with("/users/@me/scheduled-messages/") => em.emit(Event::Api { tag, result: Ok(json!({})) }),
             // The sticker popout's lookups (#stickers).
+            // "/gif": the same few GIFs for whatever was typed (none for "nothing").
+            Command::Api { tag, path, .. } if path.starts_with("/gifs/search?") => {
+                let em = em.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(600)).await;
+                    let gifs = [("xT9IgG50Fb7Mi0prBC", 480, 270), ("JIX9t2j0ZTN9S", 500, 380), ("3oriO0OEd9QIDdllqo", 480, 480), ("l0MYt5jPR6QX5pnqM", 480, 266), ("26ufdipQqU2lhNA4g", 480, 270), ("5VKbvrjxpVJCM", 250, 250)];
+                    let found: Vec<Value> = gifs
+                        .iter()
+                        .filter(|_| !path.contains("q=nothing"))
+                        .map(|(id, w, h)| {
+                            let file = |name: &str| format!("https://media.giphy.com/media/{id}/{name}");
+                            json!({ "id": id, "title": "", "url": format!("https://giphy.com/gifs/{id}"), "src": file("giphy.webp"), "gif_src": file("giphy.gif"), "preview": file("giphy_s.gif"), "width": w, "height": h })
+                        })
+                        .collect();
+                    em.emit(Event::Api { tag, result: Ok(json!(found)) });
+                });
+            }
             Command::Api { tag, path, .. } if path.starts_with("/stickers/") || path.starts_with("/sticker-packs?") => {
                 em.emit(Event::Api { tag, result: sticker_api(&path) });
             }
             // The soundboard: Discord's sounds, and playing one to the call.
-            Command::Api { tag, path, .. } if path == "/soundboard-default-sounds" => em.emit(Event::Api { tag, result: Ok(default_sounds()) }),
+            Command::Api { tag, path, .. } if path == "/soundboard-sounds/catalog" => em.emit(Event::Api { tag, result: Ok(default_sounds()) }),
             Command::Api { tag, path, .. } if path.ends_with("/send-soundboard-sound") => em.emit(Event::Api { tag, result: Ok(Value::Null) }),
             Command::ApiRaw { tag, path, .. } if path.ends_with("/send-soundboard-sound") => em.emit(Event::Api { tag, result: Ok(json!({ "status": 204, "body": null })) }),
             Command::ApiGetsPaced(gets) => {
@@ -2098,7 +2253,9 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     em.emit(Event::Api { tag, result: Err("Needs a real account (this is the demo).".into()) });
                 }
             }
-            Command::Api { tag, .. } | Command::ApiRaw { tag, .. } | Command::ApiReason { tag, .. } | Command::ApiContext { tag, .. } | Command::ApiSolved { tag, .. } | Command::ApiUpload { tag, .. } | Command::StoreFiles { tag, .. } | Command::Account { tag, .. } => em.emit(Event::Api { tag, result: Err("Needs a real account (this is the demo).".into()) }),
+            Command::Api { tag, .. } | Command::ApiRaw { tag, .. } | Command::ApiReason { tag, .. } | Command::ApiContext { tag, .. } | Command::ApiUpload { tag, .. } | Command::Schedule { tag, .. } | Command::StoreFiles { tag, .. } | Command::Account { tag, .. } => em.emit(Event::Api { tag, result: Err("Needs a real account (this is the demo).".into()) }),
+            // (Nothing asks for a captcha here.)
+            Command::ApiSolved { request, .. } => em.emit(Event::Api { tag: request.tag, result: Ok(Value::Null) }),
             Command::SpotifyPlaylists => em.emit(Event::Api {
                 tag: "spotify:playlists".into(),
                 result: Ok(json!([
@@ -2187,8 +2344,10 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             | Command::SessionOver
             | Command::EndSession { .. }
             | Command::Ack { .. }
+            | Command::AckDrop(_)
             | Command::AckManual { .. }
             | Command::AckBulk(_)
+            | Command::AckPins(_)
             | Command::DeleteMention(_) => {}
         }
     }

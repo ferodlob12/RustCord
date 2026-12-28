@@ -302,10 +302,11 @@ fn time_left(poll: &Poll) -> String {
     }
 }
 
+/// A poll answer's emoji, as Discord web sends it (a server's by its id only).
 fn emoji_json(e: &PickedEmoji) -> Value {
     match e {
         PickedEmoji::Unicode(s) => json!({ "name": crate::emoji::qualified(s) }),
-        PickedEmoji::Custom { id, name, animated } => json!({ "id": id.to_string(), "name": name, "animated": animated }),
+        PickedEmoji::Custom { id, .. } => json!({ "id": id.to_string(), "name": "" }),
     }
 }
 
@@ -405,6 +406,7 @@ fn builtin_id(name: &str) -> Option<&'static str> {
         "timeout" => "-13",
         "msg" => "-14",
         "leave" => "-15",
+        "gif" => "-16",
         "sticker" => "-17",
         "schedule" => "-19",
         _ => return None,
@@ -481,6 +483,7 @@ fn builtin_commands(source: &PickerSource) -> Vec<CommandEntry> {
             list.push(("timeout", "Timeout user", vec![user("The user to timeout"), duration, builtin_option(3, "reason", "The reason for timing them out, if any", false)]));
         }
     }
+    list.push(("gif", "Search Animated GIFs on the Web", vec![builtin_option(3, "query", "Search for a GIF", true)]));
     list.push(("msg", "Message user", vec![builtin_option(6, "user", "The user to message", true), builtin_option(3, "message", "Message to send", true)]));
     if kind == Some(channel_kind::GROUP_DM) {
         let mut silent = builtin_option(5, "silent", "Leave without notifying other members", false);
@@ -488,6 +491,7 @@ fn builtin_commands(source: &PickerSource) -> Vec<CommandEntry> {
         list.push(("leave", "Leave Group", vec![silent]));
     }
     list.push(("schedule", "Schedule a message to send later", vec![builtin_option(3, "message", "The message to send", true)]));
+    list.push(("sticker", "Search your stickers", vec![builtin_option(3, "query", "Search for a sticker", true)]));
     list.into_iter()
         .map(|(name, desc, options)| {
             let desc = crate::i18n::tr(desc);
@@ -1093,15 +1097,13 @@ impl RustCord {
             self.toast(crate::i18n::tr("That time has already passed."), true);
             return;
         }
-        let content = self.expand_shortcodes(&text, ch);
-        let content = self.resolve_mentions(&content, ch);
-        let ts =at.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let content = self.outgoing_text(&text, ch);
+        let ts = at.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         // (What the Inbox notice says once Discord has it, in Discord's words.)
         let date = crate::dates::format(&at, crate::dates::Format::LongDate);
         let notice = crate::i18n::trf("Message scheduled for {date} at {time}", &[("date", &date), ("time", &crate::dates::format(&at, crate::dates::Format::Time))]);
         self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("sched_label"), notice));
-        let body = json!({ "channel_id": ch.to_string(), "content": content, "scheduled_timestamp": ts, "flags": 0, "attachments": [] });
-        self.api("sched:create", Method::POST, "/users/@me/scheduled-messages", Some(body));
+        self.schedule_message(ch, content, ts);
     }
 
     /// The date-and-time dialog, from `at` (rounded up to the next quarter
@@ -1302,7 +1304,7 @@ impl RustCord {
             } else {
                 let body = remaining_attachments(m, id);
                 let tag = format!("remove-attachment:{msg}");
-                self.api(&tag, Method::PATCH, format!("/channels/{ch}/messages/{msg}"), Some(body));
+                self.api_in(ch, &tag, Method::PATCH, format!("/channels/{ch}/messages/{msg}"), Some(body));
                 self.compose.removing.push((tag, ch, msg, id));
             }
         } else if !answer.cancel {
@@ -1444,12 +1446,12 @@ impl RustCord {
                 .collect();
             let body = json!({
                 "content": "",
-                "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+                "nonce": crate::app::new_nonce().to_string(),
                 "poll": {
                     "question": { "text": d.question.trim() },
                     "answers": answers,
-                    "duration": d.hours,
                     "allow_multiselect": d.multi,
+                    "duration": d.hours,
                     "layout_type": 1,
                 },
             });
@@ -1476,15 +1478,25 @@ impl RustCord {
 
     /// Make `answers` your votes in a poll here; gives back the ones before.
     fn set_poll_answers(&mut self, ch: Id, msg: Id, answers: &[u32]) -> Vec<u32> {
-        let Some(poll) = self.store.message_mut(ch, msg).and_then(|m| m.poll.as_mut()) else { return Vec::new() };
-        let mine: Vec<u32> = poll.results.as_ref().map(|r| r.answer_counts.iter().filter(|c| c.me_voted).map(|c| c.id).collect()).unwrap_or_default();
-        for a in mine.iter().filter(|a| !answers.contains(a)) {
-            poll.apply_vote(*a, false, true);
+        let mut before = Vec::new();
+        let mut vote = |m: &mut Message| {
+            let Some(poll) = m.poll.as_mut() else { return };
+            let mine: Vec<u32> = poll.results.as_ref().map(|r| r.answer_counts.iter().filter(|c| c.me_voted).map(|c| c.id).collect()).unwrap_or_default();
+            for a in mine.iter().filter(|a| !answers.contains(a)) {
+                poll.apply_vote(*a, false, true);
+            }
+            for a in answers.iter().filter(|a| !mine.contains(a)) {
+                poll.apply_vote(*a, true, true);
+            }
+            before = mine;
+        };
+        // (One found by a search or pinned first: the chat's own copy has the
+        // last word on the votes before.)
+        self.other_copies_mut(ch, msg, &mut vote);
+        if let Some(m) = self.store.message_mut(ch, msg) {
+            vote(m);
         }
-        for a in answers.iter().filter(|a| !mine.contains(a)) {
-            poll.apply_vote(*a, true, true);
-        }
-        mine
+        before
     }
 
     /// Discord's answers to poll votes: a refused vote goes back to the
@@ -2212,7 +2224,7 @@ impl RustCord {
             "application_id": d.cmd["application_id"],
             "channel_id": d.channel.to_string(),
             "session_id": session_id,
-            "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+            "nonce": crate::app::new_nonce().to_string(),
             "analytics_location": "slash_ui",
             "data": data,
         });
@@ -2221,7 +2233,7 @@ impl RustCord {
             body["guild_id"] = json!(g.to_string());
         }
         if uploads.is_empty() {
-            self.api("cmd:run", Method::POST, "/interactions", Some(body));
+            self.api_in(d.channel, "cmd:run", Method::POST, "/interactions", Some(body));
         } else {
             self.rencord.name_uploads(&mut uploads);
             let tag = format!("cmd:files:{}", body["nonce"].as_str().unwrap_or_default());
@@ -2277,12 +2289,13 @@ impl RustCord {
                 continue;
             };
             let (_, mut body) = self.compose.command_files.remove(i);
-            match stored {
-                Ok(attachments) => {
+            match (stored, Id::from_value(&body["channel_id"])) {
+                (Ok(attachments), Some(channel)) => {
                     body["data"]["attachments"] = attachments;
-                    self.api("cmd:run", Method::POST, "/interactions", Some(body));
+                    self.api_in(channel, "cmd:run", Method::POST, "/interactions", Some(body));
                 }
-                Err(e) => self.toast(crate::i18n::trf("Couldn't run the command: {error}", &[("error", &e)]), true),
+                (Ok(_), None) => {}
+                (Err(e), _) => self.toast(crate::i18n::trf("Couldn't run the command: {error}", &[("error", &e)]), true),
             }
         }
         // A new forum post's files are stored: make the post, naming them.
@@ -2290,7 +2303,7 @@ impl RustCord {
             match (stored, self.compose.post_files.take()) {
                 (Ok(attachments), Some((forum, mut body))) => {
                     body["message"]["attachments"] = attachments;
-                    self.api("forum:create", Method::POST, format!("/channels/{forum}/threads"), Some(body));
+                    self.api("forum:create", Method::POST, format!("/channels/{forum}/threads?use_nested_fields=true"), Some(body));
                 }
                 (Err(e), Some(_)) => self.toast(crate::i18n::trf("Couldn't create the post: {e}", &[("e", &e)]), true),
                 // (Given up meanwhile.)

@@ -159,13 +159,18 @@ pub(super) fn text_label(
 
 /// A link in a message, its text selectable like the text around it.
 pub(super) fn link(ui: &mut Ui, text: impl Into<WidgetText>, id: Id, group: u64, line: u64) -> egui::Response {
+    link_drawn(ui, text, id, group, line).2
+}
+
+/// [`link`], with where its text was drawn.
+pub(super) fn link_drawn(ui: &mut Ui, text: impl Into<WidgetText>, id: Id, group: u64, line: u64) -> (Pos2, Arc<Galley>, egui::Response) {
     let (pos, galley, response) = Label::new(text).selectable(false).sense(egui::Sense::click()).layout_in_ui(ui);
     take(ui, id, group, Some(line), What::Text { pos, galley: galley.clone(), space: false, link: true });
     super::a11y(&response, egui::WidgetType::Link, galley.text());
     let color = ui.visuals().hyperlink_color;
     let stroke = if response.hovered() || response.has_focus() { egui::Stroke::new(1.0_f32, color) } else { egui::Stroke::NONE };
-    ui.painter().add(egui::epaint::TextShape::new(pos, galley, color).with_underline(stroke));
-    response.on_hover_cursor(CursorIcon::PointingHand)
+    ui.painter().add(egui::epaint::TextShape::new(pos, galley.clone(), color).with_underline(stroke));
+    (pos, galley, response.on_hover_cursor(CursorIcon::PointingHand))
 }
 
 /// Text about to be drawn at `pos` by the caller. `space`: see [`What::Text`].
@@ -190,8 +195,9 @@ fn take(ui: &Ui, id: Id, group: u64, line: Option<u64>, what: What) {
 }
 
 /// Applies the pointer and keyboard to this frame's text blocks, paints the
-/// selection behind them and copies it on Ctrl+C.
-pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
+/// selection behind them and copies it on Ctrl+C. `edit_box`: the open edit
+/// box in the list, which selects its own text.
+pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect, edit_box: Option<Rect>) {
     let (blocks, collecting) = ui.ctx().data_mut(|d| {
         let blocks = d
             .remove_temp::<Vec<TextBlock>>(blocks_id())
@@ -235,6 +241,7 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
             if let Some(pos) = pointer {
                 let over_list = ui.rect_contains_pointer(list_rect);
                 if !over_list
+                    || edit_box.is_some_and(|r| r.contains(pos))
                     || (!selectable_area.contains(pos)
                         && !blocks.iter().any(|b| b.rect().contains(pos)))
                 {
@@ -264,6 +271,10 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
             }
         }
 
+        // Dragging a player's slider in the list isn't dragging over its text.
+        if state.selection.is_some_and(|s| s.dragging) && ui.ctx().dragged_id().is_some() {
+            state.selection = None;
+        }
         if let Some(selection) = state.selection.as_mut() {
             if selection.dragging {
                 if let Some(pos) = pointer {
