@@ -43,8 +43,38 @@ def tile(index):
     left, top, width, _ = dialog()
     each = int(min((width - 64) / 2, 447))
     return left + 24 + index * (each + 16) + each / 2, top + 8 + 70 + 8 + 60
+def bar():
+    # How bright the top of the screen is: the menu bar is light, Apple's chooser dark.
+    png, bmp = os.path.join(out, "bar.png"), os.path.join(out, "bar.bmp")
+    subprocess.run(["screencapture", "-x", png])
+    subprocess.run(["sips", "-s", "format", "bmp", png, "--out", bmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    d = open(bmp, "rb").read()
+    start, w, h, bpp = struct.unpack("<I", d[10:14])[0], *struct.unpack("<ii", d[18:26]), struct.unpack("<H", d[28:30])[0]
+    row, n = ((w * bpp + 31) // 32) * 4, bpp // 8
+    y = 12 if h < 0 else abs(h) - 1 - 12
+    line = d[start + y * row:start + y * row + row]
+    px = [line[x * n:x * n + 3] for x in range(700, 1300, 10)]
+    return sum(sum(p) / 3 for p in px) / len(px)
+def chooser(limit):
+    began = time.time()
+    while time.time() - began < limit:
+        if bar() < 110:
+            print("CHOOSER ON SCREEN after %.0f s" % (time.time() - began)); time.sleep(2); return True
+        time.sleep(1)
+    print("NO CHOOSER within %d s" % limit); return False
+def answer(limit):
+    log, began = os.path.join(out, name + ".log"), time.time()
+    while time.time() - began < limit:
+        said = [l.strip() for l in open(log, errors="replace") if "chooser: " in l and "present" not in l]
+        if said: print("ANSWER after %.1f s: %s" % (time.time() - began, said[-1])); return
+        time.sleep(0.2)
+    print("NO ANSWER within %d s" % limit)
 for step in steps:
     op, _, rest = step.partition(":")
+    if op == "chooser":
+        if not chooser(int(rest)): break
+        continue
+    if op == "answer": answer(int(rest)); continue
     if op == "wait": time.sleep(float(rest))
     elif op == "shot": shot(rest)
     elif op == "tab": send("click %d %d" % tab(*map(int, rest.split("/"))))

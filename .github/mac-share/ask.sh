@@ -15,20 +15,23 @@ codesign -f -s - "$APP"
 for v in RUSTCORD_KEEP_OTHERS RUSTCORD_DEV_INPUT RUSTCORD_DEV_CALL RUSTCORD_PROBE_GOLIVE RUSTCORD_DEV_CONFIG RUSTCORD_DEV_VIEW; do launchctl setenv "$v" "$(printenv $v)"; done
 launchctl setenv RUST_LOG "info,rustcord=debug"
 WIDE=1920
-round() { # NAME VARIANT X Y
+round() { # NAME VARIANT SECONDS X Y
   say "$1 (variant: $2)"
   launchctl setenv RUSTCORD_PICK_VARIANT "$2"
   rm -f "$RUSTCORD_DEV_CONFIG/rustcord-test.log"
   open -n --stdout "$OUT/$1.log" --stderr "$OUT/$1.err" "$APP" --args --demo
   sleep 14
-  python3 "$HERE/drive.py" "$1" "$OUT" "$T" tile:0 wait:12 screen:1-chooser "click:$3 $4" wait:2 screen:2-after-3s wait:7 screen:3-after-10s wait:20 screen:4-after-30s wait:30 screen:5-after-60s shot:window
+  python3 "$HERE/drive.py" "$1" "$OUT" "$T" tile:0 "chooser:$3" screen:1-chooser "click:$4 $5" answer:60 wait:1 screen:2-after shot:window
   date -u +%H:%M:%S.000
   grep -hiE "chooser|panicked|go live|error" "$OUT/$1.log" "$OUT/$1.err" | head -30
   pkill -f RustCord.app; sleep 3
 }
-round screen "" $((WIDE - 96)) 30
-round window "" 960 480
-round cancel "" $((WIDE - 233)) 30
-round screen-plain plain $((WIDE - 96)) 30
-round screen-changes changes $((WIDE - 96)) 30
+round warm "" 420 $((WIDE - 96)) 30
+round screen-a "" 120 $((WIDE - 96)) 30
+round changes-a changes 120 $((WIDE - 96)) 30
+round cancel "" 120 $((WIDE - 233)) 30
+round window "" 120 960 480
+round screen-b "" 120 $((WIDE - 96)) 30
+round changes-b changes 120 $((WIDE - 96)) 30
+round plain plain 120 $((WIDE - 96)) 30
 exit 0

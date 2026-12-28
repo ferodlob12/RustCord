@@ -24,6 +24,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build RustCord
         run: cargo build --locked -p rustcord
+      - uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: app-${{ matrix.runner }}
+          path: target/debug/rustcord
+          retention-days: 1
       - name: Try Apple's chooser
         continue-on-error: true
         run: bash .github/mac-share/ask.sh 2>&1 | tee out-ask.txt
