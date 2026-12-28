@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-26-intel, macos-15]
+        runner: [macos-26-intel]
     runs-on: ${{ matrix.runner }}
     continue-on-error: true
     timeout-minutes: 100
@@ -22,23 +22,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build
-        run: cargo build --locked -p voice --example mac_share
-      - name: Try
-        continue-on-error: true
-        run: bash .github/mac-share/try.sh 2>&1 | tee out-try.txt
-      - name: Unit tests
-        continue-on-error: true
-        run: |
-          cargo test --locked -p voice --lib -- screen:: --nocapture 2>&1 | tee out-tests.txt | tail -120
       - name: Build RustCord
         run: cargo build --locked -p rustcord
-      - name: Try RustCord's own window
+      - name: Try Apple's chooser
         continue-on-error: true
-        run: bash .github/mac-share/app.sh 2>&1 | tee out-app.txt
-      - name: Libraries it needs
-        if: always()
-        run: otool -L target/debug/examples/mac_share target/debug/rustcord
+        run: bash .github/mac-share/ask.sh 2>&1 | tee out-ask.txt
       - uses: actions/upload-artifact@v7
         if: always()
         with:

@@ -1166,14 +1166,21 @@ impl Pick {
         let observer = MainThread(Observer::new(answer));
         let shown = MainThread(observer.get().clone());
         DispatchQueue::main().exec_async(move || {
-            let configuration = SCContentSharingPickerConfiguration::new();
-            configuration.set_allowed_modes(kit::PICK_WINDOW | kit::PICK_DISPLAY);
-            configuration.set_allows_changing_selected_content(false);
+            let variant = std::env::var("RUSTCORD_PICK_VARIANT").unwrap_or_default();
+            log::info!("chooser: presenting (variant {variant:?})");
             let picker = SCContentSharingPicker::shared();
-            picker.set_default_configuration(&configuration);
+            if variant != "plain" {
+                let configuration = SCContentSharingPickerConfiguration::new();
+                configuration.set_allowed_modes(kit::PICK_WINDOW | kit::PICK_DISPLAY);
+                if variant != "changes" {
+                    configuration.set_allows_changing_selected_content(false);
+                }
+                picker.set_default_configuration(&configuration);
+            }
             picker.add_observer(ProtocolObject::from_ref(&**shown.get()));
             picker.set_active(true);
             picker.present();
+            log::info!("chooser: presented");
         });
         let opened = Instant::now();
         let answer = loop {
@@ -1260,6 +1267,7 @@ define_class!(
     unsafe impl SCContentSharingPickerObserver for Observer {
         #[unsafe(method(contentSharingPicker:didCancelForStream:))]
         fn did_cancel(&self, _picker: &SCContentSharingPicker, _stream: Option<&SCStream>) {
+            log::info!("chooser: cancelled");
             let _ = self.ivars().try_send(Answer::Closed);
         }
 
@@ -1270,6 +1278,7 @@ define_class!(
             filter: &SCContentFilter,
             _stream: Option<&SCStream>,
         ) {
+            log::info!("chooser: picked, size {:?}", filter_size(filter));
             let _ = self.ivars().try_send(match filter_size(filter) {
                 Some(size) => Answer::Picked(Target {
                     filter: objc2::Message::retain(filter),
@@ -1288,6 +1297,7 @@ define_class!(
 
         #[unsafe(method(contentSharingPickerStartDidFailWithError:))]
         fn did_fail(&self, error: &NSError) {
+            log::info!("chooser: failed {error:?}");
             let _ = self.ivars().try_send(Answer::Failed(error.code()));
         }
     }
