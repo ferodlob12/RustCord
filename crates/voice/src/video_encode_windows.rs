@@ -77,7 +77,7 @@ pub(crate) struct Encoder {
     events: IMFMediaEventGenerator,
     codec: ICodecAPI,
     _activate: Activated,
-    _runtime: Runtime,
+    _runtime: Option<Runtime>,
     frame: i64,
     duration: i64,
     need_input: usize,
@@ -100,11 +100,30 @@ impl Drop for Activated {
 
 impl Encoder {
     pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
-        let runtime = Runtime::open()?;
+        let _runtime = Runtime::open()?;
+        // Try every hardware H.264 MFT returned by MFTEnumEx (important on hybrid GPU laptops).
+        let candidates = unsafe { hardware_encoders()? };
+        let mut last_err = UNAVAILABLE;
+        for candidate in candidates {
+            match unsafe { Self::try_init(config, candidate) } {
+                Ok(mut encoder) => {
+                    encoder._runtime = Some(_runtime);
+                    return Ok(encoder);
+                }
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    unsafe fn try_init(
+        config: Config,
+        activate_raw: IMFActivate,
+    ) -> Result<Self, &'static str> {
         // SAFETY: Media Foundation owns returned COM objects; the activation array is cleared
         // before its CoTaskMem allocation is released.
         unsafe {
-            let activate = Activated(hardware_encoder()?);
+            let activate = Activated(activate_raw);
             let transform: IMFTransform = activate.0.ActivateObject().map_err(|_| UNAVAILABLE)?;
             let attributes = transform.GetAttributes().map_err(|_| UNAVAILABLE)?;
             if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
@@ -186,7 +205,7 @@ impl Encoder {
                 events,
                 codec,
                 _activate: activate,
-                _runtime: runtime,
+                _runtime: None,
                 frame: 0,
                 duration: 10_000_000 / i64::from(config.fps),
                 max_bytes: config.max_bytes,
@@ -203,7 +222,13 @@ impl Encoder {
         unsafe {
             self.codec
                 .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate))
-                .map_err(|_| FAILED)
+                .map_err(|_| FAILED)?;
+            // Keep VBV buffer at ~0.5 s at the new bitrate so keyframes don't spike after drops.
+            let _ = self.codec.SetValue(
+                &CODECAPI_AVEncCommonBufferSize,
+                &VARIANT::from(bitrate / 2),
+            );
+            Ok(())
         }
     }
 
@@ -329,6 +354,47 @@ impl Encoder {
                     .ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
             let sample = std::mem::ManuallyDrop::into_inner(output.pSample).or(own);
             drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
+            if let Err(err) = &result
+                && err.code() == MF_E_TRANSFORM_STREAM_CHANGE
+            {
+                if let Ok(new_type) = self.transform.GetOutputAvailableType(0, 0) {
+                    let _ = self.transform.SetOutputType(0, &new_type, 0);
+                }
+                return self.take_output_once();
+            }
+            result.map_err(|_| FAILED)?;
+            let sample = sample.ok_or(FAILED)?;
+            let data = sample_bytes(&sample, self.max_bytes)?;
+            crate::video::validate_source(&data).map_err(|_| FAILED)?;
+            let keyframe = crate::video_codec::is_keyframe(&data);
+            Ok((data, keyframe))
+        }
+    }
+
+    fn take_output_once(&self) -> Result<(Vec<u8>, bool), &'static str> {
+        unsafe {
+            let own = if self.provides_samples {
+                None
+            } else {
+                let info = self.transform.GetOutputStreamInfo(0).map_err(|_| FAILED)?;
+                let size = output_buffer_size(&info, self.max_buffer_bytes)?;
+                let buffer = MFCreateMemoryBuffer(size).map_err(|_| FAILED)?;
+                let sample = MFCreateSample().map_err(|_| FAILED)?;
+                sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
+                Some(sample)
+            };
+            let mut output = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(own.clone()),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            };
+            let mut status = 0;
+            let result =
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
+            let sample = std::mem::ManuallyDrop::into_inner(output.pSample).or(own);
+            drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
             result.map_err(|_| FAILED)?;
             let sample = sample.ok_or(FAILED)?;
             let data = sample_bytes(&sample, self.max_bytes)?;
@@ -362,7 +428,7 @@ impl Drop for Encoder {
     }
 }
 
-unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
+unsafe fn hardware_encoders() -> Result<Vec<IMFActivate>, &'static str> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -391,12 +457,18 @@ unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
             return Err(UNAVAILABLE);
         }
         let entries_slice = std::slice::from_raw_parts_mut(entries, count as usize);
-        let selected = entries_slice.first_mut().and_then(Option::take);
+        let mut out = Vec::with_capacity(entries_slice.len());
         for entry in entries_slice {
-            *entry = None;
+            if let Some(activate) = entry.take() {
+                out.push(activate);
+            }
         }
         CoTaskMemFree(Some(entries.cast()));
-        selected.ok_or(UNAVAILABLE)
+        if out.is_empty() {
+            Err(UNAVAILABLE)
+        } else {
+            Ok(out)
+        }
     }
 }
 
@@ -427,6 +499,16 @@ unsafe fn video_type(
         media_type
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|_| UNAVAILABLE)?;
+        let hd = config.width >= 1280 || config.height >= 720;
+        let (matrix, primaries, transfer) = if hd {
+            (MFVideoTransferMatrix_BT709, MFVideoPrimaries_BT709, MFVideoTransFunc_709)
+        } else {
+            (MFVideoTransferMatrix_BT601, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709)
+        };
+        let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32);
         Ok(media_type)
     }
 }

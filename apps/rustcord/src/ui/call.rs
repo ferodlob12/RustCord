@@ -4,6 +4,7 @@
 //! a Join button. Discord's look (its call view is always in the Midnight
 //! theme: black), without Activities.
 
+use super::voice_menu::MUTED_RED;
 use super::{paint_avatar, paint_cover, paint_text_emoji, HEADER};
 use crate::app::RustCord;
 use crate::style::{bold_font, icon, icon_font, overlay, rgb, rgba, Theme};
@@ -358,22 +359,32 @@ impl RustCord {
         p.text(pos2(header.left() + 26.0, cy), Align2::CENTER_CENTER, if stage { icon::STAGE } else { icon::SPEAK }, icon_font(20.0), t.text_muted);
         let title = paint_text_emoji(ui, &p, pos2(header.left() + 44.0, cy), &name, crate::style::medium(16.0), t.header_primary);
         let mut right = header.right() - 16.0;
-        let mut header_button = |ui: &mut Ui, id: &str, glyph: &str, on: bool, tip: &str| -> bool {
-            let b = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
-            right -= 40.0;
+        let header_button = |ui: &mut Ui, right: &mut f32, id: &str, glyph: &str, on: bool, tip: &str| -> bool {
+            let b = Rect::from_center_size(pos2(*right - 12.0, cy), vec2(24.0, 24.0));
+            *right -= 40.0;
             let r = ui.interact(b.expand(4.0), egui::Id::new(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, icon_font(22.0), if r.hovered() || on { t.header_primary } else { t.interactive_normal });
             r.on_hover_text(crate::i18n::tr(tip)).clicked()
         };
         let chat_on = self.golive_ui.chat_open;
-        if header_button(ui, "call_header_chat", crate::style::icon::MESSAGE, chat_on, if chat_on { "Hide Chat" } else { "Show Chat" }) {
+        if header_button(ui, &mut right, "call_header_chat", crate::style::icon::MESSAGE, chat_on, if chat_on { "Hide Chat" } else { "Show Chat" }) {
             self.golive_ui.chat_open = !chat_on;
         }
-        if in_call && ui.ctx().viewport_id() == egui::ViewportId::ROOT && header_button(ui, "call_header_popout", icon::WINDOW_LAUNCH, false, "Pop Out") {
+        if in_call && ui.ctx().viewport_id() == super::call_popout::viewport() {
+            if let Some(ping) = self.voice.as_ref().and_then(|v| v.ping) {
+                let pc = if ping < 100 { VOICE_GREEN } else if ping < 200 { Color32::from_rgb(240, 178, 50) } else { MUTED_RED };
+                let g = p.layout_no_wrap(format!("{ping} ms"), FontId::proportional(12.5), pc);
+                let pill = Rect::from_center_size(pos2(right - g.size().x / 2.0 - 8.0, cy), vec2(g.size().x + 12.0, 22.0));
+                p.rect_filled(pill, 6.0, overlay(0.12));
+                p.galley(pill.center() - g.size() / 2.0, g, pc);
+                right = pill.left() - 10.0;
+            }
+        }
+        if in_call && ui.ctx().viewport_id() == egui::ViewportId::ROOT && header_button(ui, &mut right, "call_header_popout", icon::WINDOW_LAUNCH, false, "Pop Out") {
             self.open_call_popout(channel);
         }
         if can_invite && !in_call {
-            invite |= header_button(ui, "call_header_invite", ADD_PERSON, false, "Invite to Voice");
+            invite |= header_button(ui, &mut right, "call_header_invite", ADD_PERSON, false, "Invite to Voice");
         }
         if let Some((streamer, viewers)) = &watching {
             self.paint_watching_header(ui, &p, &t, channel, gid, *streamer, viewers, title.right(), right, cy, true);
@@ -939,7 +950,8 @@ impl RustCord {
         let muted = self.is_self_muted() || server_mute;
         let cy = bar.center().y;
         let (btn, gap, pad) = (40.0, 8.0, 4.0);
-        let group1_w = btn + 20.0 + gap + btn + pad * 2.0;
+        let in_popout = ui.ctx().viewport_id() == super::call_popout::viewport();
+        let group1_w = btn + 20.0 + gap + btn + if in_popout { gap + btn } else { 0.0 } + pad * 2.0;
         let group2_w = btn * 3.0 + gap * 2.0 + pad * 2.0;
         let hang_w = 66.0;
         let total = group1_w + 12.0 + group2_w + 12.0 + hang_w;
@@ -976,7 +988,7 @@ impl RustCord {
         if nr.clicked() {
             self.toggle_voice_menu(VoiceMenuKind::CallMic, group_rect);
         }
-        // Camera, beside the mic.
+        // Camera, beside the mic. (And direct Deafen in the Pop Out window.)
         let camera = Rect::from_min_size(pos2(nub.right() + gap, cy - 20.0), vec2(btn, btn));
         let cam_on = self.camera.on.is_some();
         let stage_audience = self.my_stage().is_some_and(|(_, r)| r != crate::store::StageRole::Speaker);
@@ -994,6 +1006,20 @@ impl RustCord {
         if cr.clicked() && connected {
             self.toggle_camera();
         }
+        if in_popout {
+            let deaf_rect = Rect::from_min_size(pos2(camera.right() + gap, cy - 20.0), vec2(btn, btn));
+            let server_deaf = self.server_muted_me().1;
+            let deaf = self.self_deaf || server_deaf;
+            let (dfill, dhover, dcolor, dtip) = if deaf {
+                (rgba(210, 45, 57, 31), rgba(210, 45, 57, 56), MUTED_RED, if server_deaf { "Server Deafened" } else { "Undeafen" })
+            } else {
+                (Color32::TRANSPARENT, overlay(0.16), Color32::WHITE, "Deafen")
+            };
+            let dr = square_button(ui, deaf_rect, egui::Id::new("call_popout_deafen"), dfill, dhover, if deaf { crate::style::icon::DEAFENED } else { crate::style::icon::HEADPHONES }, dcolor, dtip);
+            if dr.clicked() {
+                self.toggle_self_deaf();
+            }
+        }
         x = g1.right() + 12.0;
 
         // Share screen, soundboard, more.
@@ -1001,13 +1027,9 @@ impl RustCord {
         group(ui, g2);
         let slot = |i: usize| Rect::from_min_size(pos2(g2.left() + pad + i as f32 * (btn + gap), cy - 20.0), vec2(btn, btn));
         let live = self.go_live.is_some();
-        // A stream you watch on the stage: Discord's button is "Stop Watching" then.
-        let staged = (!self.golive_ui.stream_grid).then(|| self.focused_watch().map(|w| w.streamer)).flatten();
-        let can_share = live || staged.is_some() || self.can_go_live();
+        let can_share = live || self.can_go_live();
         let (fill, hover, tip) = if live {
-            (crate::golive::LIVE_RED, crate::golive::LIVE_RED.lerp_to_gamma(Color32::BLACK, 0.15), "Stop Streaming")
-        } else if staged.is_some() {
-            (overlay(0.2), overlay(0.24), "Stop Watching")
+            (crate::golive::LIVE_RED, crate::golive::LIVE_RED.lerp_to_gamma(Color32::BLACK, 0.15), "Stream Options")
         } else {
             let tip = if cfg!(target_os = "macos") {
                 "Screen sharing is available on Windows and Linux only."
@@ -1020,12 +1042,12 @@ impl RustCord {
             };
             (Color32::TRANSPARENT, overlay(0.16), tip)
         };
-        let sr = square_button(ui, slot(0), egui::Id::new("call_share"), fill, hover, crate::golive::SCREEN, if can_share { Color32::WHITE } else { t.text_muted }, tip);
+        let share_rect = slot(0);
+        let sr = square_button(ui, share_rect, egui::Id::new("call_share"), fill, hover, crate::golive::SCREEN, if can_share { Color32::WHITE } else { t.text_muted }, tip);
+        self.voice_menu_anchor(VoiceMenuKind::OwnStreamBar, share_rect);
         if sr.clicked() {
             if live {
-                self.stop_go_live();
-            } else if let Some(streamer) = staged {
-                self.stop_watch(streamer);
+                self.toggle_voice_menu(VoiceMenuKind::OwnStreamBar, share_rect);
             } else if !cfg!(target_os = "macos") {
                 self.open_share_picker();
             }
@@ -1672,6 +1694,17 @@ impl RustCord {
             }
         }
         let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - bar_h), area.max);
+        if in_call && ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            let pop = Rect::from_center_size(pos2(area.right() - 26.0, area.top() + 20.0), vec2(28.0, 28.0));
+            let pr = ui.interact(pop, egui::Id::new("dm_call_popout"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if pr.hovered() {
+                ui.painter().rect_filled(pop, 6.0, overlay(0.18));
+            }
+            ui.painter().text(pop.center(), Align2::CENTER_CENTER, icon::WINDOW_LAUNCH, icon_font(16.0), if pr.hovered() { Color32::WHITE } else { rgba(255, 255, 255, 190) });
+            if pr.on_hover_text(crate::i18n::tr("Pop Out")).clicked() {
+                self.open_call_popout(channel);
+            }
+        }
         if in_call {
             self.call_controls(ui, &t, bar, false);
         } else {

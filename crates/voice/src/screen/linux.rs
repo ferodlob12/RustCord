@@ -946,9 +946,11 @@ async fn capture_target(
                             .buffer()
                             .ok_or("The screen encoder returned no picture")?;
                         if buffer.size() > MAX_ENCODED_BYTES {
-                            return Err(
-                                "Encoded screen frame exceeds the sharing limit; choose a lower quality",
-                            );
+                            log::warn!("{what}: encoded frame ({} bytes) exceeds limit; dropping and requesting keyframe", buffer.size());
+                            preview.stats.dropped(1);
+                            waiting_keyframe = true;
+                            keyframe.store(true, Ordering::Release);
+                            continue;
                         }
                         let map = buffer
                             .map_readable()

@@ -98,6 +98,7 @@ struct Format {
     height: u32,
     stride: u32,
     crop: (u32, u32, u32, u32),
+    color: crate::VideoColorSpace,
 }
 
 // Field order is drop order: the transform and every Direct3D object are released before
@@ -134,7 +135,7 @@ impl Decoder {
                 let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                 let threads = std::thread::available_parallelism()
                     .map_or(4, |count| count.get())
-                    .clamp(2, 16) as u32;
+                    .clamp(2, 4) as u32;
                 let _ = codec.SetValue(&CODECAPI_AVDecNumWorkerThreads, &VARIANT::from(threads));
             }
             let gpu = if hardware {
@@ -290,12 +291,27 @@ impl Decoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                     | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
                 != 0;
+            let matrix = current.GetUINT32(&MF_MT_YUV_MATRIX).ok();
+            let range = current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok();
+            let full_range = range == Some(MFNominalRange_0_255.0 as u32);
+            let bt709 = match matrix {
+                Some(m) if m == MFVideoTransferMatrix_BT709.0 as u32 => true,
+                Some(m) if m == MFVideoTransferMatrix_BT601.0 as u32 => false,
+                _ => width >= 1280 || height >= 720,
+            };
+            let color = match (bt709, full_range) {
+                (true, true) => crate::VideoColorSpace::Bt709Full,
+                (true, false) => crate::VideoColorSpace::Bt709,
+                (false, true) => crate::VideoColorSpace::Bt601Full,
+                (false, false) => crate::VideoColorSpace::Bt601,
+            };
             self.own = None;
             self.format = Some(Format {
                 width,
                 height,
                 stride,
                 crop,
+                color,
             });
             Ok(())
         }
@@ -488,13 +504,29 @@ impl Drop for Decoder {
 
 /// Try to give the transform a Direct3D 11 video device for DXVA. Any failure leaves the
 /// decoder in software mode.
-unsafe fn enable_dxva(transform: &IMFTransform, attributes: &IMFAttributes) -> Option<Gpu> {
-    // SAFETY (whole function): COM/Direct3D calls on the decoder thread; out-pointers are
-    // initialized locals.
+/// Reuse one multithread-protected D3D11 device + DXGI device manager across decoders
+/// so multiple cameras/streams don't each spin up their own GPU device.
+struct SharedDxva {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
+}
+// SAFETY: Direct3D 11 device/context has `SetMultithreadProtected(true)` enabled and
+// `IMFDXGIDeviceManager` is designed to be shared across decoder threads.
+unsafe impl Send for SharedDxva {}
+unsafe impl Sync for SharedDxva {}
+
+unsafe fn shared_dxva() -> Option<Gpu> {
+    static SHARED: std::sync::Mutex<Option<SharedDxva>> = std::sync::Mutex::new(None);
+    let mut slot = SHARED.lock().ok()?;
+    if let Some(shared) = slot.as_ref() {
+        return Some(Gpu {
+            context: shared.context.clone(),
+            _manager: shared.manager.clone(),
+            device: shared.device.clone(),
+        });
+    }
     unsafe {
-        if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-            return None;
-        }
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         D3D11CreateDevice(
@@ -510,7 +542,6 @@ unsafe fn enable_dxva(transform: &IMFTransform, attributes: &IMFAttributes) -> O
         )
         .ok()?;
         let (device, context) = (device?, context?);
-        // The transform's threads and this one share the immediate context.
         let _ = device
             .cast::<ID3D11Multithread>()
             .ok()?
@@ -520,14 +551,27 @@ unsafe fn enable_dxva(transform: &IMFTransform, attributes: &IMFAttributes) -> O
         MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
         let manager = manager?;
         manager.ResetDevice(&device, token).ok()?;
+        let gpu = Gpu {
+            context: context.clone(),
+            _manager: manager.clone(),
+            device: device.clone(),
+        };
+        *slot = Some(SharedDxva { device, context, manager });
+        Some(gpu)
+    }
+}
+
+unsafe fn enable_dxva(transform: &IMFTransform, attributes: &IMFAttributes) -> Option<Gpu> {
+    // SAFETY (whole function): COM/Direct3D calls on the decoder thread.
+    unsafe {
+        if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+            return None;
+        }
+        let gpu = shared_dxva()?;
         transform
-            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu._manager.as_raw() as usize)
             .ok()?;
-        Some(Gpu {
-            context,
-            _manager: manager,
-            device,
-        })
+        Some(gpu)
     }
 }
 
@@ -681,6 +725,7 @@ fn deliver_nv12(
             uv: &bytes[chroma_start..],
             stride: pitch,
         },
+        color: format.color,
     };
     planes.validate().map_err(|_| FAILED)?;
     deliver(&planes)
@@ -702,6 +747,7 @@ mod tests {
             height: 2,
             stride: 6,
             crop: (2, 0, 2, 2),
+            color: crate::VideoColorSpace::Bt601,
         };
         let mut seen = Vec::new();
         deliver_nv12(&bytes, 6, 2, format, &mut |planes| {

@@ -30,6 +30,7 @@ pub(crate) struct Planes<'a> {
     pub y: &'a [u8],
     pub y_stride: usize,
     pub chroma: Chroma<'a>,
+    pub color: crate::VideoColorSpace,
 }
 
 const INVALID: &str = "Invalid decoded video picture";
@@ -221,15 +222,21 @@ fn clamp(value: i32) -> u8 {
 
 /// One pixel pair sharing a chroma sample, written as 8 RGBA bytes.
 #[inline(always)]
-fn pair(luma: [u8; 2], u: u8, v: u8) -> [u8; 8] {
+fn pair(luma: [u8; 2], u: u8, v: u8, color: crate::VideoColorSpace) -> [u8; 8] {
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
+    let (black, l_mul, r_v, g_u, g_v, b_u) = match color {
+        crate::VideoColorSpace::Bt601 => (16, 298, 409, 100, 208, 516),
+        crate::VideoColorSpace::Bt709 => (16, 298, 459, 55, 136, 541),
+        crate::VideoColorSpace::Bt601Full => (0, 256, 359, 88, 183, 454),
+        crate::VideoColorSpace::Bt709Full => (0, 256, 403, 48, 120, 475),
+    };
     // 128 rounds the >> 8 below.
-    let red = 409 * e + 128;
-    let green = 128 - 100 * d - 208 * e;
-    let blue = 516 * d + 128;
-    let first = 298 * (i32::from(luma[0]) - 16);
-    let second = 298 * (i32::from(luma[1]) - 16);
+    let red = r_v * e + 128;
+    let green = 128 - g_u * d - g_v * e;
+    let blue = b_u * d + 128;
+    let first = l_mul * (i32::from(luma[0]) - black);
+    let second = l_mul * (i32::from(luma[1]) - black);
     [
         clamp(first + red),
         clamp(first + green),
@@ -242,11 +249,18 @@ fn pair(luma: [u8; 2], u: u8, v: u8) -> [u8; 8] {
     ]
 }
 
+/// Color-space-aware single-pixel conversion.
+#[inline(always)]
+pub(crate) fn rgb_for(y: u8, u: u8, v: u8, color: crate::VideoColorSpace) -> [u8; 3] {
+    let [r, g, b, _, _, _, _, _] = pair([y, y], u, v, color);
+    [r, g, b]
+}
+
 /// Limited-range BT.601 for a single pixel.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let [r, g, b, _, _, _, _, _] = pair([y, y], u, v);
-    [r, g, b]
+    rgb_for(y, u, v, crate::VideoColorSpace::Bt601)
 }
 
 #[inline(always)]
@@ -257,15 +271,16 @@ fn convert_row(planes: &Planes<'_>, row: usize, line: &mut [u8]) {
     let (luma_pairs, _) = luma[..pairs * 2].as_chunks::<2>();
     let (out_pairs, _) = line[..pairs * 8].as_chunks_mut::<8>();
     let chroma_row = row / 2;
+    let color = planes.color;
     match &planes.chroma {
         Chroma::Interleaved { uv, stride } => {
             let uv = &uv[chroma_row * stride..][..width.div_ceil(2) * 2];
             let (uv_pairs, _) = uv[..pairs * 2].as_chunks::<2>();
             for ((out, luma), uv) in out_pairs.iter_mut().zip(luma_pairs).zip(uv_pairs) {
-                *out = pair(*luma, uv[0], uv[1]);
+                *out = pair(*luma, uv[0], uv[1], color);
             }
             if width % 2 == 1 {
-                let [r, g, b] = rgb(luma[width - 1], uv[pairs * 2], uv[pairs * 2 + 1]);
+                let [r, g, b] = rgb_for(luma[width - 1], uv[pairs * 2], uv[pairs * 2 + 1], color);
                 line[pairs * 8..].copy_from_slice(&[r, g, b, 255]);
             }
         }
@@ -279,10 +294,10 @@ fn convert_row(planes: &Planes<'_>, row: usize, line: &mut [u8]) {
             let u = &u[chroma_row * u_stride..][..chroma_width];
             let v = &v[chroma_row * v_stride..][..chroma_width];
             for (((out, luma), u), v) in out_pairs.iter_mut().zip(luma_pairs).zip(u).zip(v) {
-                *out = pair(*luma, *u, *v);
+                *out = pair(*luma, *u, *v, color);
             }
             if width % 2 == 1 {
-                let [r, g, b] = rgb(luma[width - 1], u[pairs], v[pairs]);
+                let [r, g, b] = rgb_for(luma[width - 1], u[pairs], v[pairs], color);
                 line[pairs * 8..].copy_from_slice(&[r, g, b, 255]);
             }
         }
@@ -341,7 +356,7 @@ fn scale_row(planes: &Planes<'_>, row: usize, height: usize, columns: &[usize], 
             + 2)
             / 4;
         let (u, v) = chroma(sx);
-        let [r, g, b] = rgb(luma as u8, u, v);
+        let [r, g, b] = rgb_for(luma as u8, u, v, planes.color);
         *pixel = [r, g, b, 255];
     }
 }
@@ -402,6 +417,7 @@ mod tests {
                         uv: &uv,
                         stride: uv_stride,
                     },
+                    color: crate::VideoColorSpace::Bt601,
                 },
                 Planes {
                     width,
@@ -414,6 +430,7 @@ mod tests {
                         u_stride: chroma_width + 3,
                         v_stride: chroma_width + 5,
                     },
+                    color: crate::VideoColorSpace::Bt601,
                 },
             ];
             for planes in &layouts {
@@ -443,7 +460,7 @@ mod tests {
                 to_nv12(planes, &mut nv12).unwrap();
                 let (y, uv) = nv12.split_at(width * height);
                 let chroma = Chroma::Interleaved { uv, stride: width };
-                let tight = Planes { width, height, y, y_stride: width, chroma };
+                let tight = Planes { width, height, y, y_stride: width, chroma, color: crate::VideoColorSpace::Bt601 };
                 let mut again = vec![0; out.len()];
                 to_rgba(&tight, width, height, &mut columns, &mut again).unwrap();
                 assert!(again == out, "{width}x{height} through NV12");
@@ -469,6 +486,7 @@ mod tests {
                 u_stride: 2,
                 v_stride: 2,
             },
+            color: crate::VideoColorSpace::Bt601,
         };
         let mut columns = Vec::new();
         let mut out = [0u8; 2 * 4];
@@ -483,6 +501,7 @@ mod tests {
             y: &y,
             y_stride: 4,
             chroma: Chroma::Interleaved { uv: &uv, stride: 4 },
+            color: crate::VideoColorSpace::Bt601,
         };
         let mut out = [0u8; 3 * 4];
         to_rgba(&planes, 3, 1, &mut columns, &mut out).unwrap();
@@ -496,6 +515,7 @@ mod tests {
             y: &y[..7],
             y_stride: 4,
             chroma: Chroma::Interleaved { uv: &uv, stride: 4 },
+            color: crate::VideoColorSpace::Bt601,
         };
         assert!(short.validate().is_err());
         let narrow = Planes {
@@ -504,6 +524,7 @@ mod tests {
             y: &y,
             y_stride: 3,
             chroma: Chroma::Interleaved { uv: &uv, stride: 4 },
+            color: crate::VideoColorSpace::Bt601,
         };
         assert!(narrow.validate().is_err());
     }
@@ -534,6 +555,7 @@ mod tests {
                 uv: &uv,
                 stride: width,
             },
+            color: crate::VideoColorSpace::Bt601,
         };
         let mut out = vec![0; width * height * 4];
         to_rgba(&planes, width, height, &mut Vec::new(), &mut out).unwrap();

@@ -1583,8 +1583,17 @@ pub(crate) async fn run(
                                 if !(100..=120_000).contains(&interval) || heartbeat_ms.is_some() {
                                     return Err("Invalid voice heartbeat negotiation");
                                 }
-                                heartbeat_ms = Some(interval.min(5000));
-                                heartbeat_at = Instant::now();
+                                let interval = interval.min(5000);
+                                heartbeat_ms = Some(interval);
+                                // Send the first heartbeat immediately instead of waiting for the next 20 ms tick.
+                                heartbeat_nonce = heartbeat_nonce.wrapping_add(1);
+                                if !ws_tx.try_json(heartbeat(heartbeat_nonce, seq_ack)) {
+                                    reconnect = Some("Voice signaling queue backed up");
+                                    continue;
+                                }
+                                awaiting_ack = Some(heartbeat_nonce);
+                                heartbeat_sent = Instant::now();
+                                heartbeat_at = heartbeat_sent + Duration::from_millis(interval);
                             }
                             // Heartbeat ACK
                             6 => {

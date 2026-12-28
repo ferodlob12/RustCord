@@ -857,6 +857,7 @@ pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFr
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
         layout: PixelLayout::Rgba,
+        color: VideoColorSpace::Bt601,
         bytes: Arc::new(rgba),
         seq: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
     })
@@ -890,12 +891,23 @@ pub enum PixelLayout {
     Nv12,
 }
 
+/// Color matrix and nominal range of a decoded [`VideoFrame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoColorSpace {
+    #[default]
+    Bt601,
+    Bt709,
+    Bt601Full,
+    Bt709Full,
+}
+
 /// One decoded or captured frame. Cloning is cheap; the pixels are shared.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub layout: PixelLayout,
+    pub color: VideoColorSpace,
     pub bytes: Arc<Vec<u8>>,
     /// Increases with every new frame.
     pub seq: u64,
@@ -1151,7 +1163,7 @@ impl WatchHandle {
                     return;
                 }
                 let chroma = video_rgba::Chroma::Interleaved { uv: &uv[shift..], stride };
-                let planes = video_rgba::Planes { width, height, y: &y[shift..], y_stride: stride, chroma };
+                let planes = video_rgba::Planes { width, height, y: &y[shift..], y_stride: stride, chroma, color: VideoColorSpace::Bt601 };
                 let _ = presenter.show(&planes, 0, settings::takes_nv12());
                 next += std::time::Duration::from_secs(1) / fps.max(1);
                 std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
@@ -1177,6 +1189,11 @@ impl WatchHandle {
             let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
             self.inner.volume.store(percent, Ordering::Relaxed);
         }
+    }
+    /// Tell the viewer loop whether Discord reported this stream as paused (`STREAM_UPDATE`),
+    /// so it does not mistake a paused stream for a stall or spam PLI / `sink_wants`.
+    pub fn set_remote_paused(&self, paused: bool) {
+        self.inner.output.set_remote_paused(paused);
     }
     /// Stop watching. Idempotent; also on drop. `Disconnected { reason: None }` follows
     /// unless the watch had already ended. Gateway opcode 19 for the stream key is the

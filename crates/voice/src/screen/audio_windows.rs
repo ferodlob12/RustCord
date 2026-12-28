@@ -692,13 +692,21 @@ mod native {
     /// as administrator, is shared with everything else that plays instead of silently.
     fn include_tree(input: &Samples, started: SyncSender<()>, app: u32) -> Result<()> {
         let mut started = Some(started);
+        let mut backoff = Duration::from_millis(250);
         while !input.stopped() {
             let result = capture(input, app, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, &mut started);
             match result {
-                Ok(()) => {}
+                Ok(()) => backoff = Duration::from_millis(250),
                 Err(error) if started.is_some() && !input.stopped() => {
                     log::warn!("Go Live: the shared application's sound can't be captured alone ({error}), so every application is heard");
                     return exclude_tree(input, started);
+                }
+                Err(error) if !input.stopped() => {
+                    log::warn!("Go Live: app audio loopback interrupted ({error}); retrying in {backoff:?}");
+                    if wait_retry(input, backoff) {
+                        return Ok(());
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
                 }
                 Err(error) => return Err(error),
             }
@@ -708,15 +716,37 @@ mod native {
 
     /// One loopback of everything except RustCord's process tree (Windows build 20348+).
     fn exclude_tree(input: &Samples, mut started: Option<SyncSender<()>>) -> Result<()> {
+        let mut backoff = Duration::from_millis(250);
         while !input.stopped() {
-            capture(
+            match capture(
                 input,
                 std::process::id(),
                 PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                 &mut started,
-            )?;
+            ) {
+                Ok(()) => backoff = Duration::from_millis(250),
+                Err(error) if started.is_none() && !input.stopped() => {
+                    log::warn!("Go Live: system audio loopback interrupted ({error}); retrying in {backoff:?}");
+                    if wait_retry(input, backoff) {
+                        return Ok(());
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
+    }
+
+    fn wait_retry(input: &Samples, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if input.stopped() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        input.stopped()
     }
 
     /// Mixes one include-mode loopback per application (Windows 10, before build 20348). There
@@ -1286,7 +1316,8 @@ mod native {
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK
                     | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 0,
                 0,
                 &format,

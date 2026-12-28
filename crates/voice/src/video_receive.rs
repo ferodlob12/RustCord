@@ -65,6 +65,8 @@ pub(crate) struct Output {
     /// The stream's statistics (watching: decoder and receiver; streaming: encoder and
     /// sender), read through `WatchHandle::stats` / `StreamHandle::stats`.
     pub stats: Arc<Counters>,
+    /// True when Discord announced this stream as paused (`STREAM_UPDATE.paused`).
+    remote_paused: AtomicBool,
 }
 impl Output {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
@@ -72,7 +74,14 @@ impl Output {
             latest: Mutex::new(None),
             wake: Box::new(wake),
             stats: Arc::default(),
+            remote_paused: AtomicBool::new(false),
         })
+    }
+    pub fn set_remote_paused(&self, paused: bool) {
+        self.remote_paused.store(paused, Ordering::Release);
+    }
+    pub fn is_remote_paused(&self) -> bool {
+        self.remote_paused.load(Ordering::Acquire)
     }
     pub fn latest(&self) -> Option<crate::VideoFrame> {
         self.latest
@@ -844,11 +853,12 @@ impl Publisher {
         height: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<(), &'static str> {
-        self.publish_as(PixelLayout::Rgba, width, height, fill)
+        self.publish_as(PixelLayout::Rgba, crate::VideoColorSpace::Bt601, width, height, fill)
     }
     fn publish_as(
         &mut self,
         layout: PixelLayout,
+        color: crate::VideoColorSpace,
         width: usize,
         height: usize,
         fill: impl FnOnce(&mut [u8]),
@@ -878,6 +888,7 @@ impl Publisher {
             width: u32::try_from(width).map_err(|_| "Invalid video picture size")?,
             height: u32::try_from(height).map_err(|_| "Invalid video picture size")?,
             layout,
+            color,
             bytes: pixels,
             seq: self.seq,
         };
@@ -909,9 +920,16 @@ impl Presenter {
             upright: Vec::new(),
         }
     }
-    /// `rotation` in quarter turns. With `nv12`, a picture that needs neither turning nor
-    /// scaling stays the way it was decoded.
+    /// `rotation` in quarter turns. With `nv12`, a picture that needs no turning stays
+    /// as NV12 up to 4K (`MAX_LIVE_DIMENSION`) for GPU color conversion.
     pub fn show(&mut self, planes: &Planes<'_>, rotation: u8, nv12: bool) -> Result<(), &'static str> {
+        if nv12 && rotation == 0 && planes.width <= MAX_LIVE_DIMENSION && planes.width % 2 == 0 && planes.height % 2 == 0 {
+            let mut converted = Ok(());
+            self.publisher.publish_as(PixelLayout::Nv12, planes.color, planes.width, planes.height, |out| {
+                converted = crate::video_rgba::to_nv12(planes, out);
+            })?;
+            return converted;
+        }
         // Sideways pictures are bounded by their width as shown.
         let sideways = rotation % 2 == 1;
         let (width, height) = if sideways {
@@ -921,12 +939,6 @@ impl Presenter {
             output_size(planes.width, planes.height)
         };
         let mut converted = Ok(());
-        if nv12 && rotation == 0 && (width, height) == (planes.width, planes.height) && width % 2 == 0 && height % 2 == 0 {
-            self.publisher.publish_as(PixelLayout::Nv12, width, height, |out| {
-                converted = crate::video_rgba::to_nv12(planes, out);
-            })?;
-            return converted;
-        }
         let (columns, upright) = (&mut self.columns, &mut self.upright);
         let (shown_width, shown_height) = if sideways { (height, width) } else { (width, height) };
         self.publisher.publish(shown_width, shown_height, |out| {
@@ -1031,6 +1043,11 @@ impl Backend {
                                 v: picture.v(),
                                 u_stride,
                                 v_stride,
+                            },
+                            color: if width >= 1280 || height >= 720 {
+                                crate::VideoColorSpace::Bt709
+                            } else {
+                                crate::VideoColorSpace::Bt601
                             },
                         })
                     }
@@ -1843,7 +1860,7 @@ mod tests {
         let mut shown = |(width, height): (usize, usize), rotation, nv12| {
             let (y, uv) = (vec![90; width * height], vec![128; width.div_ceil(2) * 2 * height.div_ceil(2)]);
             let chroma = Chroma::Interleaved { uv: &uv, stride: width.div_ceil(2) * 2 };
-            let planes = Planes { width, height, y: &y, y_stride: width, chroma };
+            let planes = Planes { width, height, y: &y, y_stride: width, chroma, color: crate::VideoColorSpace::Bt601 };
             presenter.show(&planes, rotation, nv12).unwrap();
             let frame = sink.latest().unwrap();
             ((frame.width, frame.height), frame.layout, frame.bytes.len())
@@ -1852,6 +1869,7 @@ mod tests {
         assert_eq!(shown((8, 4), 0, false), ((8, 4), PixelLayout::Rgba, 128));
         assert_eq!(shown((8, 4), 1, true), ((4, 8), PixelLayout::Rgba, 128));
         assert_eq!(shown((7, 4), 0, true), ((7, 4), PixelLayout::Rgba, 112));
-        assert_eq!(shown((3840, 2160), 0, true), ((2560, 1440), PixelLayout::Rgba, 2560 * 1440 * 4));
+        assert_eq!(shown((3840, 2160), 0, true), ((3840, 2160), PixelLayout::Nv12, 3840 * 2160 * 3 / 2));
+        assert_eq!(shown((3840, 2160), 0, false), ((2560, 1440), PixelLayout::Rgba, 2560 * 1440 * 4));
     }
 }

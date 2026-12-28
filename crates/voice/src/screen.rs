@@ -495,7 +495,7 @@ impl Worker {
         let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
             (None, None)
         } else {
-            let (send, receive) = tokio::sync::mpsc::channel(4);
+            let (send, receive) = tokio::sync::mpsc::channel(16);
             (Some(send), Some(receive))
         };
         let (changes, changed) = std::sync::mpsc::channel();
@@ -880,6 +880,18 @@ fn encode_loop(
     let mut latest_frame: Option<RawFrame> = None;
     let mut publisher = Publisher::new(preview.clone());
     let mut preview_pacer = PreviewPacer::default();
+    #[cfg(target_os = "windows")]
+    let mut pending_resize: Option<((u32, u32), Instant)> = None;
+    #[cfg(target_os = "windows")]
+    let resize_cap = if settings.height >= 1440 {
+        settings.height
+    } else if settings.height >= 1080 {
+        1080
+    } else if settings.height >= 720 {
+        720
+    } else {
+        0
+    };
 
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
         let mut switched = false;
@@ -1008,6 +1020,40 @@ fn encode_loop(
         }
         if !encode_due(settings, fresh, now, &mut next_frame) {
             continue;
+        }
+        // On Windows, follow resized/maximized shared windows after a 500 ms settle
+        // (matching Linux) instead of permanently letterboxing into the initial size.
+        #[cfg(target_os = "windows")]
+        if fresh
+            && matches!(settings.source, SourceId::Window(_))
+            && let Some(cur) = latest_frame.as_ref()
+            && let Ok(resized) = Settings::new(
+                settings.source,
+                (cur.width, cur.height),
+                crate::StreamQuality {
+                    max_height: resize_cap,
+                    fps: settings.fps,
+                },
+                settings.audio,
+            )
+            && (resized.width != settings.width || resized.height != settings.height)
+        {
+            let size = (resized.width, resized.height);
+            match pending_resize {
+                Some((seen, at)) if seen == size && now.duration_since(at) >= Duration::from_millis(500) => {
+                    pending_resize = None;
+                    settings = resized;
+                    preview
+                        .stats
+                        .set_size(settings.width as usize, settings.height as usize);
+                    encoding = None;
+                    keyframe.store(true, Ordering::Release);
+                }
+                Some((seen, _)) if seen == size => {}
+                _ => pending_resize = Some((size, now)),
+            }
+        } else {
+            pending_resize = None;
         }
         // Drop before encoding while the transport is behind, so the encoder never references
         // a picture the receiver did not get.
@@ -1141,6 +1187,13 @@ impl ScreenEncoder {
         {
             self.bitrate = bitrate;
             return Ok(false);
+        }
+        if self.hardware.is_some() {
+            // Hardware MFT rejected dynamic bitrate update; apply hysteresis before tearing down
+            // and recreating the encoder + IDR every second.
+            if !software_rate_change(self.bitrate, bitrate) {
+                return Ok(false);
+            }
         }
         if self.hardware.is_none() {
             // OpenH264 exposes no safe runtime bitrate setter, and a restart costs an IDR:
@@ -2074,6 +2127,7 @@ mod tests {
                         height,
                         y: picture.y(),
                         y_stride,
+                        color: crate::VideoColorSpace::Bt601,
                         chroma: crate::video_rgba::Chroma::Planar {
                             u: picture.u(),
                             v: picture.v(),

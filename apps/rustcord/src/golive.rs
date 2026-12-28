@@ -104,6 +104,17 @@ const STREAM_STABLE: Duration = Duration::from_secs(60);
 /// something Discord won't change its mind about: a refused encryption or codec, malformed
 /// signaling). The reasons are the voice crate's.
 fn connection_lost(reason: &str) -> bool {
+    const TERMINAL: [&str; 6] = [
+        "disconnected this device",
+        "rate limit",
+        "4004",
+        "4014",
+        "4021",
+        "4022",
+    ];
+    if TERMINAL.iter().any(|t| reason.to_ascii_lowercase().contains(t)) {
+        return false;
+    }
     const LOST: [&str; 16] = [
         "connection lost",
         "connection closed",
@@ -138,6 +149,8 @@ pub struct GoLive {
     pub connected: bool,
     /// Alone in the stream: DAVE has no peer yet, so no frames are sent until someone joins.
     pub waiting: bool,
+    /// Whether this stream is currently paused (`STREAM_SET_PAUSED` / `STREAM_UPDATE.paused`).
+    pub paused: bool,
     pub handle: Option<Arc<voice::StreamHandle>>,
     /// What the stream becomes once its capture has switched (Stream Settings).
     changing: Option<(voice::ScreenSource, voice::StreamQuality, bool)>,
@@ -162,6 +175,7 @@ impl GoLive {
 pub(crate) struct OwnStream {
     pub quality: voice::StreamQuality,
     pub audio: bool,
+    pub paused: bool,
     /// It has started: there is something to change.
     pub up: bool,
     /// The quality a new resolution or frame rate is picked into.
@@ -192,6 +206,7 @@ pub struct Watching {
     pub volume: f32,
     /// Muted for you (the stream's "Mute"); `volume` stays for unmuting.
     pub muted: bool,
+    pub paused: bool,
     pub fullscreen: bool,
     /// Who else is watching (STREAM_CREATE / STREAM_UPDATE `viewer_ids`).
     pub viewers: Vec<Id>,
@@ -276,6 +291,8 @@ pub struct GoLiveUi {
     /// The picture-in-picture window's corner, and how far a drag has moved it.
     pub pip_corner: PipCorner,
     pub pip_drag: Option<egui::Vec2>,
+    /// Last pointer position and egui time while watching fullscreen (2.5 s auto-hide).
+    pub fs_mouse: Option<(egui::Pos2, f64)>,
 }
 
 /// Where the picture-in-picture window sits: a corner of the app, as in Discord
@@ -728,6 +745,7 @@ impl RustCord {
             gen: next_gen(),
             connected: false,
             waiting: false,
+            paused: false,
             handle: None,
             changing: None,
             viewers: Vec::new(),
@@ -774,11 +792,21 @@ impl RustCord {
         Some(OwnStream {
             quality,
             audio,
+            paused: g.paused,
             up: g.connected && g.handle.is_some(),
             base: adjustable_quality(self.voice_ui.prefs.stream_preset, quality),
             premium: self.stream_premium(),
             tier: self.voice_guild_tier(),
         })
+    }
+
+    /// Pause or resume your own outgoing stream (`STREAM_SET_PAUSED`).
+    pub fn toggle_own_stream_paused(&mut self) {
+        if let Some(g) = self.go_live.as_mut() {
+            g.paused = !g.paused;
+            let (key, paused) = (g.key.clone(), g.paused);
+            self.backend.send(Command::StreamSetPaused { key, paused });
+        }
     }
 
     /// A resolution or frame rate from that menu: the stream carries on with it, and it is
@@ -892,6 +920,7 @@ impl RustCord {
             size: (16, 9),
             volume: self.voice_ui.prefs.stream_volumes.get(&streamer.0).map_or(1.0, |v| v / 100.0),
             muted: self.voice_ui.prefs.stream_mutes.contains(&streamer.0),
+            paused: false,
             fullscreen: false,
             viewers: Vec::new(),
             zoom: 1.0,
@@ -991,22 +1020,30 @@ impl RustCord {
                 }
             }
             "STREAM_SERVER_UPDATE" => {
-                // A null endpoint means "wait for the next one".
-                let (Some(token), Some(endpoint)) = (d["token"].as_str(), d["endpoint"].as_str()) else { return };
-                let server = Some((token.to_string(), endpoint.to_string()));
+                // A null endpoint means "wait for the next one": clear the stale endpoint so
+                // a drop doesn't retry against the dead server.
+                let server = match (d["token"].as_str(), d["endpoint"].as_str()) {
+                    (Some(token), Some(endpoint)) => Some((token.to_string(), endpoint.to_string())),
+                    _ => None,
+                };
                 if mine {
                     if let Some(g) = self.go_live.as_mut() {
                         g.setup.server = server;
                         g.setup.started = false;
+                        g.connected = false;
+                        g.requested_at = Instant::now();
                     }
                 } else if let Some(i) = watched {
                     let w = &mut self.watching[i];
                     w.setup.server = server;
                     w.setup.started = false;
+                    w.connected = false;
+                    w.requested_at = Instant::now();
                 }
             }
             "STREAM_UPDATE" => {
                 // Discord's "viewer joined / left" sounds, for streams of up to 25 viewers.
+                let paused = d["paused"].as_bool();
                 let mut change = None;
                 let mut note = |before: usize, after: usize| {
                     if before != after && before.max(after) <= 25 {
@@ -1016,6 +1053,9 @@ impl RustCord {
                 if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
                     let before = g.viewers.len();
                     g.viewers = ids(&d["viewer_ids"]);
+                    if let Some(p) = paused {
+                        g.paused = p;
+                    }
                     if g.connected {
                         note(before, g.viewers.len());
                     }
@@ -1024,6 +1064,12 @@ impl RustCord {
                     let w = &mut self.watching[i];
                     let before = w.viewers.len();
                     w.viewers = ids(&d["viewer_ids"]);
+                    if let Some(p) = paused {
+                        w.paused = p;
+                        if let Some(h) = &w.handle {
+                            h.set_remote_paused(p);
+                        }
+                    }
                     if w.connected {
                         note(before, w.viewers.len());
                     }
@@ -1106,6 +1152,7 @@ impl RustCord {
             (_, Some(h)) => match self.watching.iter_mut().find(|w| w.gen == gen) {
                 Some(w) => {
                     h.set_volume(w.playback_volume());
+                    h.set_remote_paused(w.paused);
                     w.handle = Some(h);
                 }
                 None => h.stop(),
@@ -1391,7 +1438,7 @@ impl RustCord {
         let ctx = ui.ctx().clone();
         let mut out = StreamCell::default();
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return out };
-        let (connected, size, tex, channel, muted) = (w.connected, w.size, w.frame.drawn(&ctx), w.channel, w.muted);
+        let (connected, size, tex, channel, muted, paused) = (w.connected, w.size, w.frame.drawn(&ctx), w.channel, w.muted, w.paused);
         let (zoom, cover, mut pan) = (w.zoom, w.cover, w.pan);
         let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
         // Zoomed in, the picture can be dragged about (Discord's repositioning).
@@ -1427,6 +1474,10 @@ impl RustCord {
                 p.text(rect.center() + vec2(0.0, font * 1.6), Align2::CENTER_CENTER, text, FontId::proportional(font), t.text_muted);
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
+        }
+        if paused {
+            p.rect_filled(rect, 12.0, Color32::from_black_alpha(130));
+            p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Stream paused"), bold_font(if small { 13.0 } else { 16.0 }), Color32::WHITE);
         }
         // Stream Info, top-left, while the pointer is on it (unless Stream Info Overlay is off).
         if hovered && tex.is_some() && !small && !self.voice_ui.prefs.hide_stream_info {
@@ -1596,7 +1647,7 @@ impl RustCord {
         let Some(streamer) = self.focused_watch().map(|w| w.streamer) else { return };
         self.refresh_frames(ctx);
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
-        let (tex, size, channel, muted) = (w.frame.drawn(ctx), w.size, w.channel, w.muted);
+        let (tex, size, channel, muted, paused) = (w.frame.drawn(ctx), w.size, w.channel, w.muted, w.paused);
         let screen = ctx.screen_rect();
         let pip = vec2(PIP_WIDTH.min(screen.width() * 0.4), PIP_WIDTH.min(screen.width() * 0.4) * 9.0 / 16.0);
         // Clear of the title bar above and the message box below.
@@ -1630,6 +1681,10 @@ impl RustCord {
                 }
             }
             paint_live(p, pos2(rect.left() + 8.0, rect.top() + 16.0), 10.0);
+            if paused {
+                p.rect_filled(rect, 8.0, Color32::from_black_alpha(130));
+                p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Stream paused"), bold_font(13.0), Color32::WHITE);
+            }
             let hovered = eframe::pointer_over(ui, rect) || resp.hovered() || resp.dragged();
             let mut on_btn = false;
             if hovered {
@@ -1696,18 +1751,30 @@ impl RustCord {
 
     /// Full screen: the picture over everything, Esc (or double-click) to leave.
     pub fn watching_fullscreen_ui(&mut self, ctx: &egui::Context) {
-        let Some(w) = self.watching.iter().find(|w| w.fullscreen) else { return };
-        let streamer = w.streamer;
+        let Some(w_idx) = self.watching.iter().position(|w| w.fullscreen) else { return };
+        let streamer = self.watching[w_idx].streamer;
+        let stream_count = self.watching.len();
         self.refresh_frames(ctx);
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
-        let (tex, size, zoom, cover, mut pan, muted) = (w.frame.drawn(ctx), w.size, w.zoom, w.cover, w.pan, w.muted);
+        let (tex, size, zoom, cover, mut pan, muted, volume, paused) = (w.frame.drawn(ctx), w.size, w.zoom, w.cover, w.pan, w.muted, w.volume, w.paused);
+        let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
         let screen = ctx.screen_rect();
         // Esc closes an open menu first.
         let menu_open = self.voice_menu_open(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer));
         let mut leave = !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut menu_at = None;
         let mut toggle_mute = false;
+        let mut new_volume: Option<(f32, bool)> = None;
+        let mut switch_dir: i32 = 0;
         let mut new_pan = None;
+        let now_t = ctx.input(|i| i.time);
+        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+            let moved = self.golive_ui.fs_mouse.is_none_or(|(prev, _)| (prev - pos).length_sq() > 2.0);
+            if moved {
+                self.golive_ui.fs_mouse = Some((pos, now_t));
+            }
+        }
+        let recent_move = self.golive_ui.fs_mouse.is_some_and(|(_, at)| now_t - at < 2.5);
         egui::Area::new(egui::Id::new("watch_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let sense = if zoom > 1.0 { Sense::click_and_drag() } else { Sense::click() };
             let (r, resp) = ui.allocate_exact_size(screen.size(), sense);
@@ -1725,15 +1792,61 @@ impl RustCord {
                 let (video, uv) = stream_view(r, size.0 as f32, size.1 as f32, cover, zoom, pan);
                 egui::Image::new((tex.id(), video.size())).uv(uv).paint_at(ui, video);
             }
+            if paused {
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Stream paused"), bold_font(22.0), Color32::WHITE);
+            }
             let mut on_bar = false;
-            if eframe::pointer_over(ui, r) {
+            let bar_cols = if stream_count > 1 { 5.0 } else { 3.0 };
+            let bar_w = bar_cols * 32.0 + (bar_cols - 1.0) * 6.0 + 12.0 + 92.0;
+            let bar_rect = Rect::from_min_size(pos2(r.right() - 16.0 - bar_w, r.top() + 16.0), vec2(bar_w, 40.0));
+            let pointer_on_bar = eframe::pointer_over(ui, bar_rect);
+            let show_bar = menu_open || pointer_on_bar || recent_move;
+            if show_bar {
+                if !menu_open && !pointer_on_bar {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
                 let p = ui.painter();
-                let bar_w = 3.0 * 32.0 + 2.0 * 6.0 + 12.0;
-                let bar_rect = Rect::from_min_size(pos2(r.right() - 16.0 - bar_w, r.top() + 16.0), vec2(bar_w, 40.0));
-                p.rect_filled(bar_rect, 10.0, Color32::from_black_alpha(175));
-                let btn = |idx: usize| Rect::from_min_size(pos2(bar_rect.left() + 6.0 + idx as f32 * 38.0, bar_rect.top() + 4.0), vec2(32.0, 32.0));
+                // Compact resolution/FPS badge on top-left.
+                let res_text = if stats.width > 0 {
+                    format!("{}x{} · {:.0} fps", stats.width, stats.height, stats.fps)
+                } else {
+                    format!("{}x{}", size.0, size.1)
+                };
+                let rg = p.layout_no_wrap(res_text, FontId::proportional(12.5), Color32::WHITE);
+                let badge = Rect::from_min_size(pos2(r.left() + 16.0, r.top() + 16.0), vec2(rg.size().x + 16.0, 28.0));
+                p.rect_filled(badge, 8.0, Color32::from_black_alpha(175));
+                p.galley(badge.center() - rg.size() / 2.0, rg, Color32::WHITE);
 
-                let mr = btn(0);
+                p.rect_filled(bar_rect, 10.0, Color32::from_black_alpha(175));
+                let mut bx = bar_rect.left() + 6.0;
+                if stream_count > 1 {
+                    let prev_r = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(32.0, 32.0));
+                    let pr = ui.interact(prev_r, egui::Id::new(("fs_prev", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let pr_hov = pr.hovered();
+                    if pr_hov {
+                        p.rect_filled(prev_r, 6.0, crate::style::rgba(255, 255, 255, 35));
+                    }
+                    p.text(prev_r.center(), Align2::CENTER_CENTER, "‹", FontId::proportional(20.0), Color32::WHITE);
+                    if pr.on_hover_text(crate::i18n::tr("Previous Stream")).clicked() {
+                        switch_dir = -1;
+                    }
+                    bx += 38.0;
+                    let next_r = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(32.0, 32.0));
+                    let nr = ui.interact(next_r, egui::Id::new(("fs_next", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let nr_hov = nr.hovered();
+                    if nr_hov {
+                        p.rect_filled(next_r, 6.0, crate::style::rgba(255, 255, 255, 35));
+                    }
+                    p.text(next_r.center(), Align2::CENTER_CENTER, "›", FontId::proportional(20.0), Color32::WHITE);
+                    if nr.on_hover_text(crate::i18n::tr("Next Stream")).clicked() {
+                        switch_dir = 1;
+                    }
+                    bx += 38.0;
+                    on_bar |= pr_hov || nr_hov;
+                }
+
+                let mr = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(32.0, 32.0));
                 let mresp = ui.interact(mr, egui::Id::new(("fs_mute", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let m_hov = mresp.hovered();
                 if m_hov {
@@ -1742,8 +1855,19 @@ impl RustCord {
                 let (mg, mt) = if muted { (crate::style::icon::MUTE, "Unmute Stream") } else { (crate::style::icon::SPEAK, "Mute Stream") };
                 p.text(mr.center(), Align2::CENTER_CENTER, mg, icon_font(16.0), Color32::WHITE);
                 toggle_mute = mresp.on_hover_text(crate::i18n::tr(mt)).clicked();
+                bx += 38.0;
 
-                let or = btn(1);
+                // Inline quick volume slider (0..200%).
+                let sl_r = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(84.0, 32.0));
+                let mut vol_pct = if muted { 0.0 } else { (volume * 100.0).clamp(0.0, 200.0) };
+                let sresp = ui.put(sl_r, egui::Slider::new(&mut vol_pct, 0.0..=200.0).show_value(false));
+                if sresp.changed() || sresp.drag_stopped() {
+                    new_volume = Some((vol_pct / 100.0, sresp.drag_stopped()));
+                }
+                bx += 92.0;
+
+                let p = ui.painter();
+                let or = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(32.0, 32.0));
                 let oresp = ui.interact(or, egui::Id::new(("fs_more", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let o_hov = oresp.hovered();
                 if o_hov {
@@ -1753,8 +1877,9 @@ impl RustCord {
                 if oresp.on_hover_text(crate::i18n::tr("Stream Options")).clicked() {
                     menu_at = Some(or.left_bottom());
                 }
+                bx += 38.0;
 
-                let er = btn(2);
+                let er = Rect::from_min_size(pos2(bx, bar_rect.top() + 4.0), vec2(32.0, 32.0));
                 let eresp = ui.interact(er, egui::Id::new(("fs_exit", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let e_hov = eresp.hovered();
                 if e_hov {
@@ -1763,7 +1888,7 @@ impl RustCord {
                 p.text(er.center(), Align2::CENTER_CENTER, EXIT_FULLSCREEN, icon_font(16.0), Color32::WHITE);
                 leave |= eresp.on_hover_text(crate::i18n::tr("Exit Full Screen (Esc)")).clicked();
 
-                on_bar = m_hov || o_hov || e_hov;
+                on_bar |= m_hov || o_hov || e_hov || sresp.hovered() || sresp.dragged() || pointer_on_bar;
             }
             if !on_bar {
                 leave |= resp.double_clicked();
@@ -1777,8 +1902,20 @@ impl RustCord {
                 w.pan = pan;
             }
         }
+        if let Some((vol, done)) = new_volume {
+            self.set_watch_volume(streamer, vol, done);
+        }
         if toggle_mute {
             self.toggle_watch_mute(streamer);
+        }
+        if switch_dir != 0 && self.watching.len() > 1 {
+            let len = self.watching.len() as i32;
+            let next_idx = ((w_idx as i32 + switch_dir).rem_euclid(len)) as usize;
+            let next_streamer = self.watching[next_idx].streamer;
+            for (i, w) in self.watching.iter_mut().enumerate() {
+                w.fullscreen = i == next_idx;
+            }
+            self.focus_stream(Some(next_streamer));
         }
         if let Some(at) = menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer), Rect::from_min_size(at, vec2(1.0, 1.0)));
@@ -2043,8 +2180,33 @@ impl RustCord {
                     // window (Linux) there are no windows to list, so it says so instead.
                     let (header, _) = ui.allocate_exact_size(vec2(width, 70.0), Sense::hover());
                     let p = ui.painter().clone();
-                    let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0, 38.0));
+                    let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0 - if LISTS_WINDOWS { 46.0 } else { 0.0 }, 38.0));
                     if LISTS_WINDOWS {
+                        let ref_r = Rect::from_min_size(pos2(bar.right() + 8.0, bar.top()), vec2(38.0, 38.0));
+                        let rr = ui.interact(ref_r, egui::Id::new("share_refresh"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        p.rect_filled(ref_r, 10.0, if rr.hovered() { t.bg_hover } else { t.bg_tertiary });
+                        p.text(ref_r.center(), Align2::CENTER_CENTER, "\u{E72C}", icon_font(16.0), if rr.hovered() { t.header_primary } else { t.interactive_normal });
+                        if rr.on_hover_text(crate::i18n::tr("Refresh")).clicked() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let ctx2 = ctx.clone();
+                            pk.sources = None;
+                            pk.thumbs.clear();
+                            pk.rx = rx;
+                            let _ = std::thread::Builder::new().name("rustcord-share-sources".into()).spawn(move || {
+                                let sources = voice::screen_sources();
+                                let list = sources.clone().unwrap_or_default();
+                                let _ = tx.send(PickerMsg::Sources(sources));
+                                ctx2.request_repaint();
+                                for s in list {
+                                    if let Some(f) = voice::screen_thumbnail(&s, 448) {
+                                        if tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
+                                            return;
+                                        }
+                                        ctx2.request_repaint();
+                                    }
+                                }
+                            });
+                        }
                         p.rect_filled(bar, 12.0, t.bg_tertiary);
                         let tab_width = (bar.width() - 12.0) / 2.0;
                         for (i, (windows, label)) in [(true, "Applications"), (false, "Entire Screen")].into_iter().enumerate() {
@@ -2763,7 +2925,7 @@ mod tests {
     #[test]
     fn the_stream_menu_locks_what_you_cant_stream_at() {
         let q = |max_height, fps| voice::StreamQuality { max_height, fps };
-        let stream = |premium, tier| OwnStream { quality: q(720, 30), audio: true, up: true, base: q(720, 30), premium, tier };
+        let stream = |premium, tier| OwnStream { quality: q(720, 30), audio: true, up: true, paused: false, base: q(720, 30), premium, tier };
         assert_eq!(stream(0, None).needs(q(720, 30)), None);
         assert_eq!(stream(0, None).needs(q(720, 60)), Some(stream_quality_needs(720)));
         assert_eq!(stream(0, Some(1)).needs(q(1080, 30)), Some(stream_quality_needs(1080)));

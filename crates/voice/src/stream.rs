@@ -394,8 +394,16 @@ impl VideoWatch {
         &mut self,
         receivers: &mut Receivers,
         decoder: Option<&DecoderQueue>,
+        paused: bool,
         now: Instant,
     ) -> bool {
+        if paused {
+            self.last_picture_at = now;
+            if let Some(decoder) = decoder {
+                self.pictures = decoder.counters.pictures.load(Ordering::Relaxed);
+            }
+            return false;
+        }
         let Some(decoder) = decoder else { return false };
         let pictures = decoder.counters.pictures.load(Ordering::Relaxed);
         if pictures != self.pictures {
@@ -441,6 +449,8 @@ fn share_encoder(audio: bool) -> Result<Option<StreamAudio>, &'static str> {
     encoder
         .set_bitrate(Bitrate::Bits(128_000))
         .map_err(|_| "Stream audio bitrate configuration failed")?;
+    let _ = encoder.set_inband_fec(true);
+    let _ = encoder.set_packet_loss_perc(5);
     Ok(Some(StreamAudio {
         encoder,
         pending: Vec::with_capacity(STREAM_AUDIO_PENDING),
@@ -484,6 +494,7 @@ pub(crate) async fn run_stream(
         .map(|sink| sink.stats.clone())
         .or_else(|| video.as_ref().map(|video| video.stats.clone()))
         .unwrap_or_default();
+    let remote_sink = sink.clone();
     let (decoder, lost) = match sink.map(spawn_decoder).transpose()? {
         Some((decoder, lost)) => (Some(decoder), Some(lost)),
         None => (None, None),
@@ -796,7 +807,8 @@ pub(crate) async fn run_stream(
                         udp_failures.send(socket, &crypto.seal_rtcp(&header, &body)?, "Stream NACK send failed")?;
                     }
                 }
-                let stalled = watch.tick(&mut receivers, decoder.as_ref(), now);
+                let paused = remote_sink.as_ref().is_some_and(|s| s.is_remote_paused());
+                let stalled = watch.tick(&mut receivers, decoder.as_ref(), paused, now);
                 if decoder.is_some() && now >= next_receive_stats {
                     let outcomes = receivers.take_stats();
                     let late = playout.take_late();
@@ -1284,7 +1296,7 @@ pub(crate) async fn run_stream(
                     }
                     Message::Ping(data) => send(&mut ws, Message::Pong(data)).await?,
                     // (Codes a new connection would only get again are named.)
-                    Message::Close(Some(frame)) if matches!(u16::from(frame.code), 4004 | 4012 | 4016 | 4017 | 4020) => {
+                    Message::Close(Some(frame)) if matches!(u16::from(frame.code), 4004 | 4006 | 4009 | 4012 | 4014 | 4016 | 4017 | 4020 | 4021 | 4022) => {
                         return Err(crate::transport::close_reason(u16::from(frame.code)));
                     }
                     Message::Close(_) => return Err("Discord stream connection closed"),

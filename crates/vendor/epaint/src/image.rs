@@ -98,13 +98,40 @@ pub struct VideoColors {
 }
 
 impl VideoColors {
-    /// BT.601 in studio range, what calls and streams are in.
+    /// BT.601 in studio range, what SD calls and streams are in.
     pub const BT601: Self = Self {
         black: 16.0 / 255.0,
         light: 298.0 / 256.0,
         red: 409.0 / 256.0,
         green: [100.0 / 256.0, 208.0 / 256.0],
         blue: 516.0 / 256.0,
+    };
+
+    /// BT.709 in studio range (16..235), standard for HD/4K screenshares and streams.
+    pub const BT709: Self = Self {
+        black: 16.0 / 255.0,
+        light: 298.0 / 256.0,
+        red: 459.0 / 256.0,
+        green: [55.0 / 256.0, 136.0 / 256.0],
+        blue: 541.0 / 256.0,
+    };
+
+    /// BT.601 in full range (0..255).
+    pub const BT601_FULL: Self = Self {
+        black: 0.0,
+        light: 1.0,
+        red: 1.402,
+        green: [0.344136, 0.714136],
+        blue: 1.772,
+    };
+
+    /// BT.709 in full range (0..255).
+    pub const BT709_FULL: Self = Self {
+        black: 0.0,
+        light: 1.0,
+        red: 1.5748,
+        green: [0.187324, 0.468124],
+        blue: 1.8556,
     };
 
     fn color(&self, brightness: u8, blueness: u8, redness: u8) -> Color32 {

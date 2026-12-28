@@ -41,6 +41,8 @@ pub enum VoiceMenuKind {
     Stream(Id),
     /// Right-click on your own stream, in its tile or on the stage.
     OwnStream,
+    /// Quick menu opened from the bottom call bar / Voice Connected Share button while live.
+    OwnStreamBar,
     /// The channel header's bell: mute the channel, its notification level.
     Notify(Id),
     /// The user panel's Share Your Screen while you watch streams: Discord's
@@ -104,6 +106,7 @@ enum Act {
     StopStreaming,
     StreamQuality(voice::StreamQuality),
     StreamAudio,
+    StreamPause,
     StreamFullscreen(Id),
     /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
     StreamView(Id, f32, bool),
@@ -397,7 +400,7 @@ impl RustCord {
         let frame = ctx.cumulative_pass_nr();
         // A stream's menu goes with the stream.
         if matches!(menu.kind, VoiceMenuKind::Stream(streamer) if self.watched_stream_volume(streamer).is_none())
-            || (menu.kind == VoiceMenuKind::OwnStream && self.go_live.is_none())
+            || (matches!(menu.kind, VoiceMenuKind::OwnStream | VoiceMenuKind::OwnStreamBar) && self.go_live.is_none())
             || (menu.kind == VoiceMenuKind::ManageStreams && !self.offers_stop_watching())
         {
             self.voice_ui.menu = None;
@@ -493,13 +496,14 @@ impl RustCord {
             _ => Vec::new(),
         };
         let live = self.go_live.is_some();
-        let own_stream = self.own_stream().filter(|_| kind == VoiceMenuKind::OwnStream);
+        let own_stream = self.own_stream().filter(|_| matches!(kind, VoiceMenuKind::OwnStream | VoiceMenuKind::OwnStreamBar));
 
         let (pivot, pos) = match kind {
             VoiceMenuKind::Input | VoiceMenuKind::Output => (Align2::LEFT_BOTTOM, pos2(menu.anchor.left(), menu.anchor.top() - 4.0)),
             VoiceMenuKind::CallMic => (Align2::CENTER_BOTTOM, pos2(menu.anchor.center().x, menu.anchor.top() - 8.0)),
             VoiceMenuKind::CallMore => (Align2::RIGHT_BOTTOM, pos2(menu.anchor.right(), menu.anchor.top() - 8.0)),
             VoiceMenuKind::User(..) | VoiceMenuKind::Stream(_) | VoiceMenuKind::OwnStream => (Align2::LEFT_TOP, menu.anchor.min),
+            VoiceMenuKind::OwnStreamBar => (Align2::CENTER_BOTTOM, pos2(menu.anchor.center().x, menu.anchor.top() - 8.0)),
             VoiceMenuKind::Notify(_) => (Align2::RIGHT_TOP, pos2(menu.anchor.right(), menu.anchor.bottom() + 8.0)),
             VoiceMenuKind::ManageStreams => (Align2::CENTER_BOTTOM, pos2(menu.anchor.center().x, menu.anchor.top() - 8.0)),
         };
@@ -694,7 +698,7 @@ impl RustCord {
                                 }
                             }
                         }
-                        VoiceMenuKind::OwnStream => {
+                        VoiceMenuKind::OwnStream | VoiceMenuKind::OwnStreamBar => {
                             // Discord's order. Its Pop Out Stream, More Options and View
                             // Stream Preview have nothing to open here.
                             let Some(own) = &own_stream else { return };
@@ -715,6 +719,9 @@ impl RustCord {
                                 }
                                 if check_row(ui, &t, "Share Stream Audio", own.audio).clicked() {
                                     acts.push(Act::StreamAudio);
+                                }
+                                if item_row(ui, &t, None, if own.paused { "Resume Stream" } else { "Pause Stream" }, false).clicked() {
+                                    acts.push(Act::StreamPause);
                                 }
                             });
                             if !on_quality && eframe::pointer_over(ui, ui.min_rect()) {
@@ -1079,6 +1086,10 @@ impl RustCord {
                 }
                 Act::StreamQuality(quality) => self.set_own_stream_quality(quality),
                 Act::StreamAudio => self.toggle_own_stream_audio(),
+                Act::StreamPause => {
+                    self.toggle_own_stream_paused();
+                    close = true;
+                }
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
                 Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),

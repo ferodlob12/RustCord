@@ -2250,7 +2250,7 @@ impl RustCord {
         let fg = if live { Color32::WHITE } else if can_share { t.header_primary } else { t.text_muted };
         ui.painter().text(share.center(), Align2::CENTER_CENTER, crate::golive::SCREEN, icon_font(18.0), fg);
         let tip = if live {
-            "Stop Streaming"
+            "Stream Options"
         } else if cfg!(target_os = "macos") && !self.offers_stop_watching() {
             "Screen sharing is available on Windows and Linux only."
         } else if can_share {
@@ -2282,12 +2282,13 @@ impl RustCord {
             if self.offers_stop_watching() {
                 self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::ManageStreams, share);
             } else if live {
-                self.stop_go_live();
+                self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::OwnStreamBar, share);
             } else if !cfg!(target_os = "macos") {
                 self.open_share_picker();
             }
         }
         self.voice_menu_anchor(crate::ui::voice_menu::VoiceMenuKind::ManageStreams, share);
+        self.voice_menu_anchor(crate::ui::voice_menu::VoiceMenuKind::OwnStreamBar, share);
         if camera_clicked {
             self.toggle_camera();
         }

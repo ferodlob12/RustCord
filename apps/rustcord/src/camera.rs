@@ -40,6 +40,8 @@ pub struct CameraState {
     pub focused: Option<discord::model::Id>,
     /// The stage's picture (that camera, or your own stream) fills the screen.
     pub fullscreen: bool,
+    /// Last pointer position and egui time while in fullscreen (for 2.5 s auto-hide).
+    fs_mouse: Option<(egui::Pos2, f64)>,
 }
 
 impl CameraState {
@@ -462,7 +464,16 @@ impl RustCord {
                 ui.painter().rect_filled(r, 0.0, Color32::BLACK);
                 let video = crate::golive::fit(r, tex.size_vec2().x, tex.size_vec2().y);
                 egui::Image::new((tex.id(), video.size())).paint_at(ui, video);
-                if eframe::pointer_over(ui, r) {
+                let now = ctx.input(|i| i.time);
+                if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+                    let moved = self.camera.fs_mouse.is_none_or(|(prev, _)| (prev - pos).length_sq() > 2.0);
+                    if moved {
+                        self.camera.fs_mouse = Some((pos, now));
+                    }
+                }
+                let show_hint = self.camera.fs_mouse.is_some_and(|(_, at)| now - at < 2.5);
+                if show_hint {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     ui.painter().text(egui::pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, crate::i18n::tr("Esc to exit full screen"), egui::FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
                 }
                 leave |= resp.double_clicked();

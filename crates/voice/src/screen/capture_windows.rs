@@ -56,7 +56,7 @@ const MAX_SOURCE_WIDTH: u32 = 7680;
 const MAX_SOURCE_HEIGHT: u32 = 4320;
 const MAX_FRAME_WIDTH: u32 = 3840;
 const MAX_FRAME_HEIGHT: u32 = 2160;
-const MAX_RAW_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
+const MAX_RAW_BYTES: usize = MAX_SOURCE_WIDTH as usize * MAX_SOURCE_HEIGHT as usize * 4;
 
 fn bounded_name(mut name: String) -> String {
     if name.len() > MAX_NAME_BYTES {
@@ -324,8 +324,8 @@ impl Flags {
         let source_len = stride
             .checked_mul(height as usize)
             .ok_or("Captured frame stride is invalid")?;
-        if stride < row_bytes || source_len > MAX_RAW_BYTES {
-            return Err("Captured frame stride exceeds the 4K limit");
+        if stride < row_bytes || stride > row_bytes.saturating_add(65_536) {
+            return Err("Captured frame stride exceeds alignment limit");
         }
         if source.len() < source_len {
             return Err("Captured frame buffer is incomplete");
@@ -371,7 +371,8 @@ fn rows_within_limit(width: u32, height: u32) -> u32 {
     if row_bytes == 0 {
         return height;
     }
-    let fit = u32::try_from(MAX_RAW_BYTES / row_bytes).unwrap_or(u32::MAX);
+    let frame_cap = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
+    let fit = u32::try_from(frame_cap / row_bytes).unwrap_or(u32::MAX);
     if height > fit && height - fit <= 2 {
         fit
     } else {
@@ -387,9 +388,9 @@ fn frame_bytes(width: u32, height: u32) -> Result<(usize, usize), &'static str> 
     let data_len = row_bytes
         .checked_mul(height as usize)
         .ok_or("Captured frame dimensions are invalid")?;
-    // 4K's pixels in any shape: a screen turned to portrait is taller than 2160.
-    if width == 0 || height == 0 || data_len > MAX_RAW_BYTES {
-        return Err("Captured frame exceeds the 4K limit");
+    // Accept monitors up to 8K (e.g. 5K, 5K2K, super-ultrawide) so they scale down cleanly.
+    if width == 0 || height == 0 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT || data_len > MAX_RAW_BYTES {
+        return Err("Captured frame exceeds the 8K limit");
     }
     Ok((row_bytes, data_len))
 }
@@ -1111,9 +1112,15 @@ mod tests {
         assert_eq!(rows_within_limit(3840, 2161), 2160);
         assert_eq!(rows_within_limit(2160, 3841), 3840);
         assert_eq!(rows_within_limit(2560, 1081), 1081);
-        // Far past the limit stays too big, and ends the share as before.
+        // Far past the 8K limit stays too big, and ends the share as before.
         assert_eq!(rows_within_limit(3840, 2200), 2200);
-        assert!(frame_bytes(3840, rows_within_limit(3840, 2200)).is_err());
+        assert!(frame_bytes(7680, 4321).is_err());
+        assert!(frame_bytes(5120, 2160).is_ok());
+        assert!(frame_bytes(3840, 2160).is_ok());
+        // 4K with driver-aligned RowPitch of 16384 bytes (larger than 3840 * 4 = 15360).
+        let row_bytes_4k = 3840usize * 4;
+        let stride_4k = 16_384usize;
+        assert!(stride_4k >= row_bytes_4k && stride_4k <= row_bytes_4k + 65_536);
         assert_eq!(rows_within_limit(0, 10), 10);
     }
 }

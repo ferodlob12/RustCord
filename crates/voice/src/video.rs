@@ -138,7 +138,9 @@ pub(crate) struct Rate {
 impl Rate {
     pub fn new(maximum: u32, now: Instant) -> Self {
         Self {
-            target: maximum,
+            // Start conservatively (up to 4 Mbps) and ramp up on clean feedback
+            // rather than bursting 15-20 Mbps on frame 0 over modest uplinks.
+            target: maximum.min(4_000_000).max(250_000),
             maximum,
             at: now,
             last_congestion: now,

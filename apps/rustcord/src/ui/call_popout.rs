@@ -6,7 +6,7 @@ use crate::style::{icon, icon_font};
 use discord::model::Id;
 use eframe::egui::{self, vec2, Align2, Color32, Context, Rect, Ui, ViewportId};
 
-fn viewport() -> ViewportId {
+pub(super) fn viewport() -> ViewportId {
     ViewportId::from_hash_of("call_popout")
 }
 
@@ -156,10 +156,16 @@ impl RustCord {
     pub(crate) fn call_popout_ui(&mut self, ctx: &Context) {
         let Some(mut window) = self.call_popout.take() else { return };
         let channel = window.channel;
-        let active = self.screen == Screen::Main && self.voice.as_ref().is_some_and(|v| v.channel == channel && v.guild.is_some());
+        let active = self.screen == Screen::Main && self.voice.as_ref().is_some_and(|v| v.channel == channel);
         let mut keep = false;
         if active {
-            let name = self.store.channels.get(&channel).and_then(|c| c.name.as_deref()).unwrap_or_default();
+            let name = self.store.channels.get(&channel).map(|c| {
+                if c.guild_id.is_some() {
+                    c.name.clone().unwrap_or_default()
+                } else {
+                    self.store.label(c)
+                }
+            }).unwrap_or_default();
             let mut builder = egui::ViewportBuilder::default().with_title(format!("{name} - RustCord")).with_decorations(true)
                 .with_min_inner_size([640.0, 360.0]).with_inner_size([960.0, 600.0]);
             // (On Windows its class has the icon; macOS's windows have none.)

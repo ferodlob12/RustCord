@@ -242,7 +242,7 @@ impl Capture {
                 if matches!(settings.source, SourceId::Camera(_)) {
                     ""
                 } else {
-                    "target-usage=1 "
+                    "target-usage=4 "
                 },
                 bitrate / 1000
             ),
@@ -260,7 +260,7 @@ impl Capture {
             String::new()
         } else {
             format!(
-                "{encoder} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline !"
+                "{encoder} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au,profile=main !"
             )
         };
         // Camera previews retain their existing cap. The screen branch already has a rate filter.
@@ -748,10 +748,10 @@ mod tests {
             let caps = sample.caps().unwrap().structure(0).unwrap();
             assert_eq!(
                 caps.get::<String>("profile").unwrap(),
-                "constrained-baseline"
+                "main"
             );
         }
-        assert_eq!(encoder.property::<u32>("target-usage"), 1);
+        assert_eq!(encoder.property::<u32>("target-usage"), 4);
         assert!(capture.set_bitrate(4_000_000));
         assert_eq!(encoder.property::<u32>("bitrate"), 4000);
     }

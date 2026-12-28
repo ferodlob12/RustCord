@@ -23,12 +23,14 @@ pub(crate) enum Chroma {
     Planar,
 }
 
-/// Bilinear source tap: byte offsets of the two neighbours and the 8-bit blend weight.
+/// Source span for one destination sample: either bilinear (`start == end` or `weight`)
+/// or integer area/box average over `[near, far)` source indices when downscaling.
 #[derive(Clone, Copy)]
 struct Tap {
     near: usize,
     far: usize,
     weight: u32,
+    box_count: usize,
 }
 
 /// Destination axis mapping into a source axis, with letterbox bounds.
@@ -36,20 +38,33 @@ struct Axis {
     taps: Vec<Tap>,
     start: usize,
     end: usize,
+    step: usize,
 }
 
 impl Axis {
-    fn new(source: usize, scaled: usize, destination: usize, step: usize) -> Self {
+    fn new(source: usize, scaled: usize, destination: usize, step: usize, area: bool) -> Self {
         let start = (destination - scaled) / 2;
         let taps = (0..scaled)
             .map(|index| {
-                let position = ((index as f64 + 0.5) * source as f64 / scaled as f64 - 0.5)
-                    .clamp(0.0, (source - 1) as f64);
-                let near = position as usize;
-                Tap {
-                    near: near * step,
-                    far: (near + 1).min(source - 1) * step,
-                    weight: ((position - near as f64) * 256.0) as u32,
+                if area {
+                    let s0 = (index * source) / scaled;
+                    let s1 = (((index + 1) * source).div_ceil(scaled)).clamp(s0 + 1, source);
+                    Tap {
+                        near: s0 * step,
+                        far: s1 * step,
+                        weight: 0,
+                        box_count: s1 - s0,
+                    }
+                } else {
+                    let position = ((index as f64 + 0.5) * source as f64 / scaled as f64 - 0.5)
+                        .clamp(0.0, (source - 1) as f64);
+                    let near = position as usize;
+                    Tap {
+                        near: near * step,
+                        far: (near + 1).min(source - 1) * step,
+                        weight: ((position - near as f64) * 256.0) as u32,
+                        box_count: 0,
+                    }
                 }
             })
             .collect();
@@ -57,6 +72,16 @@ impl Axis {
             taps,
             start,
             end: start + scaled,
+            step,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            taps: Vec::new(),
+            start: 0,
+            end: 0,
+            step: 0,
         }
     }
 
@@ -90,12 +115,15 @@ pub(crate) fn bgra_to_yuv420(
     let scaled_height = ((source_height as f64 * scale).round() as usize).clamp(1, height);
     // Same size: every tap lands exactly on a source pixel, so skip the interpolation.
     let identity = (source_width, source_height) == (width, height);
+    let bt709 = width >= 1280 || height >= 720;
+    let downscale_x = source_width > scaled_width;
+    let downscale_y = source_height > scaled_height;
     let (columns, rows) = if identity {
         (Axis::empty(), Axis::empty())
     } else {
         (
-            Axis::new(source_width, scaled_width, width, 4),
-            Axis::new(source_height, scaled_height, height, frame.stride),
+            Axis::new(source_width, scaled_width, width, 4, downscale_x),
+            Axis::new(source_height, scaled_height, height, frame.stride, downscale_y),
         )
     };
 
@@ -140,6 +168,7 @@ pub(crate) fn bgra_to_yuv420(
             source: &frame.data,
             stride: frame.stride,
             identity,
+            bt709,
             columns: &columns,
             rows: &rows,
             width,
@@ -175,22 +204,13 @@ struct Band<'a> {
     stride: usize,
     /// Source and destination sizes match: read pixels directly.
     identity: bool,
+    bt709: bool,
     columns: &'a Axis,
     rows: &'a Axis,
     width: usize,
     first: usize,
     luma: &'a mut [u8],
     chroma: Out<'a>,
-}
-
-impl Axis {
-    fn empty() -> Self {
-        Self {
-            taps: Vec::new(),
-            start: 0,
-            end: 0,
-        }
-    }
 }
 
 impl Band<'_> {
@@ -208,10 +228,10 @@ impl Band<'_> {
             self.sample(row + 1, &mut bottom);
             let offset = pair * 2 * width;
             for (x, rgb) in top.iter().enumerate() {
-                self.luma[offset + x] = luma(*rgb);
+                self.luma[offset + x] = luma(*rgb, self.bt709);
             }
             for (x, rgb) in bottom.iter().enumerate() {
-                self.luma[offset + width + x] = luma(*rgb);
+                self.luma[offset + width + x] = luma(*rgb, self.bt709);
             }
             let chroma_row = pair * width / 2;
             for x in 0..width / 2 {
@@ -221,7 +241,7 @@ impl Band<'_> {
                         *total += channel;
                     }
                 }
-                let (u, v) = chroma(sum.map(|total| (total + 2) / 4));
+                let (u, v) = chroma(sum.map(|total| (total + 2) / 4), self.bt709);
                 match &mut self.chroma {
                     Out::Interleaved(uv) => {
                         uv[2 * (chroma_row + x)] = u;
@@ -253,7 +273,7 @@ impl Band<'_> {
                         u32::from(pixel[2]),
                         u32::from(pixel[1]),
                         u32::from(pixel[0]),
-                    ]);
+                    ], self.bt709);
                 }
             }
             let average = |a: &[u8; 8], b: &[u8; 8], byte: usize| {
@@ -269,7 +289,7 @@ impl Band<'_> {
                     let uv = &mut uv[chroma_row * 2..][..width];
                     for (out, (a, b)) in uv.as_chunks_mut::<2>().0.iter_mut().zip(blocks) {
                         let (u, v) =
-                            chroma([average(a, b, 2), average(a, b, 1), average(a, b, 0)]);
+                            chroma([average(a, b, 2), average(a, b, 1), average(a, b, 0)], self.bt709);
                         *out = [u, v];
                     }
                 }
@@ -279,7 +299,7 @@ impl Band<'_> {
                     for ((u, v), (a, b)) in plane_u.iter_mut().zip(plane_v.iter_mut()).zip(blocks)
                     {
                         (*u, *v) =
-                            chroma([average(a, b, 2), average(a, b, 1), average(a, b, 0)]);
+                            chroma([average(a, b, 2), average(a, b, 1), average(a, b, 0)], self.bt709);
                     }
                 }
             }
@@ -292,12 +312,82 @@ impl Band<'_> {
             out.fill([0; 3]);
             return;
         };
+        if y.box_count > 0 {
+            let y_step = self.rows.step;
+            for (column, rgb) in out.iter_mut().enumerate() {
+                let Some(x) = self.columns.tap(column) else {
+                    *rgb = [0; 3];
+                    continue;
+                };
+                if x.box_count > 0 {
+                    let mut acc = [0u64; 3];
+                    let mut count = 0u64;
+                    let mut ry = y.near;
+                    while ry < y.far {
+                        let line = &self.source[ry..];
+                        let mut rx = x.near;
+                        while rx < x.far {
+                            acc[0] += u64::from(line[rx + 2]);
+                            acc[1] += u64::from(line[rx + 1]);
+                            acc[2] += u64::from(line[rx]);
+                            count += 1;
+                            rx += 4;
+                        }
+                        ry += y_step;
+                    }
+                    let half = count / 2;
+                    *rgb = acc.map(|v| ((v + half) / count) as u32);
+                } else {
+                    let mut acc = [0u64; 3];
+                    let mut ry = y.near;
+                    while ry < y.far {
+                        let line = &self.source[ry..];
+                        for (channel, value) in acc.iter_mut().enumerate() {
+                            let byte = 2 - channel;
+                            let a = u32::from(line[x.near + byte]);
+                            let px = if x.weight == 0 {
+                                a
+                            } else {
+                                (a * (256 - x.weight) + u32::from(line[x.far + byte]) * x.weight + 128) >> 8
+                            };
+                            *value += u64::from(px);
+                        }
+                        ry += y_step;
+                    }
+                    let count = y.box_count as u64;
+                    let half = count / 2;
+                    *rgb = acc.map(|v| ((v + half) / count) as u32);
+                }
+            }
+            return;
+        }
         let (near, far) = (&self.source[y.near..], &self.source[y.far..]);
         for (column, rgb) in out.iter_mut().enumerate() {
             let Some(x) = self.columns.tap(column) else {
                 *rgb = [0; 3];
                 continue;
             };
+            if x.box_count > 0 {
+                let mut acc = [0u64; 3];
+                let mut rx = x.near;
+                while rx < x.far {
+                    for (channel, value) in acc.iter_mut().enumerate() {
+                        let byte = 2 - channel;
+                        let a = u32::from(near[rx + byte]);
+                        let px = if y.weight == 0 {
+                            a
+                        } else {
+                            (a * (256 - y.weight) + u32::from(far[rx + byte]) * y.weight + 128) >> 8
+                        };
+                        *value += u64::from(px);
+                    }
+                    rx += 4;
+                }
+                let count = x.box_count as u64;
+                let half = count / 2;
+                *rgb = acc.map(|v| ((v + half) / count) as u32);
+                continue;
+            }
             for (channel, value) in rgb.iter_mut().enumerate() {
                 // BGRA: red is byte 2, green 1, blue 0.
                 let byte = 2 - channel;
@@ -319,14 +409,27 @@ impl Band<'_> {
     }
 }
 
-fn luma([r, g, b]: [u32; 3]) -> u8 {
-    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
+fn luma([r, g, b]: [u32; 3], bt709: bool) -> u8 {
+    if bt709 {
+        (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8
+    } else {
+        (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
+    }
 }
 
-fn chroma([r, g, b]: [u32; 3]) -> (u8, u8) {
+fn chroma([r, g, b]: [u32; 3], bt709: bool) -> (u8, u8) {
     let (r, g, b) = (r as i32, g as i32, b as i32);
-    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+    let (u, v) = if bt709 {
+        (
+            ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128,
+            ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128,
+        )
+    } else {
+        (
+            ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128,
+            ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128,
+        )
+    };
     (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
 }
 
@@ -388,14 +491,15 @@ mod tests {
             }
             let mut banded = vec![0; width * height * 3 / 2];
             bgra_to_yuv420(&frame, width, height, Chroma::Interleaved, &mut banded).unwrap();
-            let columns = Axis::new(333, 240, width, 4);
-            let rows = Axis::new(250, 180, height, frame.stride);
+            let columns = Axis::new(333, 240, width, 4, true);
+            let rows = Axis::new(250, 180, height, frame.stride, true);
             let mut single = vec![0; width * height * 3 / 2];
             let (luma, uv) = single.split_at_mut(width * height);
             Band {
                 source: &frame.data,
                 stride: frame.stride,
                 identity: false,
+                bt709: false,
                 columns: &columns,
                 rows: &rows,
                 width,
@@ -420,8 +524,8 @@ mod tests {
             let mut direct = vec![0; width * height * 3 / 2];
             bgra_to_yuv420(&frame, width, height, chroma, &mut direct).unwrap();
             // The interpolating path on the same 1:1 geometry, in one band.
-            let columns = Axis::new(width, width, width, 4);
-            let rows = Axis::new(height, height, height, stride);
+            let columns = Axis::new(width, width, width, 4, false);
+            let rows = Axis::new(height, height, height, stride, false);
             let mut interpolated = vec![0; width * height * 3 / 2];
             let (luma, planes) = interpolated.split_at_mut(width * height);
             let out = match chroma {
@@ -435,6 +539,7 @@ mod tests {
                 source: &frame.data,
                 stride,
                 identity: false,
+                bt709: false,
                 columns: &columns,
                 rows: &rows,
                 width,

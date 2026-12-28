@@ -50,7 +50,12 @@ impl LivePicture {
         }
         let format = match frame.layout {
             voice::PixelLayout::Rgba => VideoFormat::Rgba,
-            voice::PixelLayout::Nv12 => VideoFormat::Nv12(VideoColors::BT601),
+            voice::PixelLayout::Nv12 => VideoFormat::Nv12(match frame.color {
+                voice::VideoColorSpace::Bt601 => VideoColors::BT601,
+                voice::VideoColorSpace::Bt709 => VideoColors::BT709,
+                voice::VideoColorSpace::Bt601Full => VideoColors::BT601_FULL,
+                voice::VideoColorSpace::Bt709Full => VideoColors::BT709_FULL,
+            }),
         };
         let mut image = VideoImage { size: [frame.width as usize, frame.height as usize], format, bytes: frame.bytes.clone() };
         if image.bytes.is_empty() || !image.is_whole() {
@@ -98,7 +103,7 @@ mod tests {
 
     fn frame(width: u32, height: u32, seq: u64) -> voice::VideoFrame {
         let rgba = (1..=width * height).flat_map(|p| [p as u8, 0, 0, 255]).collect::<Vec<u8>>();
-        voice::VideoFrame { width, height, layout: voice::PixelLayout::Rgba, bytes: rgba.into(), seq }
+        voice::VideoFrame { width, height, layout: voice::PixelLayout::Rgba, color: voice::VideoColorSpace::Bt601, bytes: rgba.into(), seq }
     }
 
     /// The red of each pixel, as the renderer is given them.
@@ -132,7 +137,7 @@ mod tests {
     fn a_decoder_s_picture_goes_to_the_renderer_as_it_is() {
         let ctx = Context::default();
         let bytes: Arc<Vec<u8>> = Arc::new([[16; 4], [235; 4], [128; 4]].concat());
-        let nv12 = voice::VideoFrame { width: 4, height: 2, layout: voice::PixelLayout::Nv12, bytes: bytes.clone(), seq: 1 };
+        let nv12 = voice::VideoFrame { width: 4, height: 2, layout: voice::PixelLayout::Nv12, color: voice::VideoColorSpace::Bt601, bytes: bytes.clone(), seq: 1 };
         LivePicture::default().show(&ctx, "test", &nv12, false);
         let delta = ctx.tex_manager().write().take_delta();
         let Some((_, last)) = delta.set.last() else { panic!("no texture") };
