@@ -1,0 +1,41 @@
+/**
+ * @name Fermín Trujillo Dark
+ * @author Personalizado
+ * @version 1.1.0
+ * @description Tema oscuro original con Fermín Trujillo, Real Betis, Kiko Rivera y Churumbel de Málaga, siempre detrás de todas las pestañas.
+ */
+
+:root {
+    --background-image: url("https://raw.githubusercontent.com/ferodlob12/RustCord/main/themes/betis_fermin_kiko_churumbel.png");
+}
+
+#app-mount {
+    background-image: var(--background-image);
+}
+
+/* Barra de servidores y lista de canales: oscuro original */
+.guilds_c48ade {
+    background-color: rgba(18, 18, 20, 0.92);
+}
+
+.sidebar_c48ade {
+    background-color: rgba(18, 18, 20, 0.88);
+}
+
+/* Zona principal (chat y pestañas): casi transparente para que los colores se vean vivos */
+.chat_f75fb0 {
+    background-color: rgba(26, 26, 30, 0.10);
+}
+
+/* Panel de usuario, caja de mensajes y menús: bien legibles */
+.panels_c48ade {
+    background-color: rgba(24, 24, 28, 0.92);
+}
+
+.channelTextArea_f75fb0 {
+    background-color: rgba(34, 35, 39, 0.85);
+}
+
+.menu_c1e9c4 {
+    background-color: rgba(24, 24, 28, 0.96);
+}
