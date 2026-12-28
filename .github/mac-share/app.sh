@@ -13,7 +13,6 @@ echo '{"christmas_2026_seen":true,"whats_new_seen":"9.9.9","show_whats_new":fals
 
 say "RustCord with the permission: it lists screens and windows itself"
 show 0 0
-C=$(sed -n 's/.*centre //p' "$OUT/window.txt")
 RUST_LOG="info,rustcord=debug" "$BIN" --demo > "$OUT/app-list.log" 2>&1 & P=$!
 sleep 14
 python3 "$HERE/drive.py" app-list "$OUT" "$T" shot:windows tab:1/3 wait:1 shot:screens tab:2/3 wait:2 shot:devices screen:desktop tab:1/3 tile:0 wait:2 shot:picked
@@ -29,7 +28,7 @@ for v in RUSTCORD_KEEP_OTHERS RUSTCORD_DEV_INPUT RUSTCORD_DEV_CALL RUSTCORD_PROB
 launchctl setenv RUST_LOG "info,rustcord=debug"
 open -n --stdout "$OUT/app-ask.log" --stderr "$OUT/app-ask.err" "$APP" --args --demo
 sleep 14
-python3 "$HERE/drive.py" app-ask "$OUT" "$T" shot:window tile:0 wait:4 screen:chooser "click:$C" wait:3 screen:after shot:after
+python3 "$HERE/drive.py" app-ask "$OUT" "$T" shot:window tile:0 wait:9 screen:chooser "click:$((WIDE - 96)) 30" wait:4 screen:after shot:after
 pkill -f RustCord.app; sleep 1
 grep -hiE "panicked|go live|error" "$OUT/app-ask.log" "$OUT/app-ask.err" | head -20
 hide

@@ -6509,10 +6509,9 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
         }
         ("_press", [x, y, ..]) => {
             let pos = egui::pos2(*x, *y);
+            // Temporary: pressed and released in one frame, GitHub's Macs draw too slowly for a click.
             raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers });
-            if let Ok(mut p) = PRESSED.lock() {
-                *p = Some(pos);
-            }
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
         }
         // `rclick x y`: a right click (move, press, release on later frames).
         ("rclick", [x, y, ..]) => {

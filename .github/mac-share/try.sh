@@ -69,10 +69,12 @@ show 0 0 sound minimise
 within 60 "$BIN" window "RustCord test" 26 "$OUT/minimised"
 hide
 
+OPENS=4; [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ] && OPENS=12
 pick() { # NAME X Y
   rm -f "$OUT/pick.log" "$OUT/pick.err"
   open -n --stdout "$OUT/pick.log" --stderr "$OUT/pick.err" "$PWD/Probe.app" --args pick 7 "$OUT/$1"
-  sleep 4
+  # (macOS 26 takes longer to put its chooser up.)
+  sleep "$OPENS"
   screencapture -x "$OUT/$1-1-open.png"
   "$T/click" "$2" "$3"; sleep 1
   "$T/click" "$2" "$3" click; sleep 3
