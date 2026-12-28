@@ -133,7 +133,6 @@ pub(crate) enum Status {
     UserJoined(u64),
     UserLeft(u64),
     Ping(u32),
-    Quality { jitter_ms: u32, loss: u8 },
 }
 
 pub(crate) fn negotiation_timeout(
@@ -396,9 +395,16 @@ fn select_protocol(address: IpAddr, port: u16) -> Value {
         "codecs":call_codecs(),
     }})
 }
-/// Opcode 5 Speaking; flag 1 is the microphone.
-fn speaking(on: bool, ssrc: u32) -> Value {
-    json!({"op":5,"d":{"speaking":u8::from(on),"delay":0,"ssrc":ssrc}})
+/// Opcode 5 Speaking; flag 1 is microphone, flag 4 is priority speaker (1 | 4 = 5).
+fn speaking(on: bool, priority: bool, ssrc: u32) -> Value {
+    let flags = if !on {
+        0u8
+    } else if priority {
+        5u8
+    } else {
+        1u8
+    };
+    json!({"op":5,"d":{"speaking":flags,"delay":0,"ssrc":ssrc}})
 }
 /// Opcode 23 Ready For Transition.
 fn ready_for_transition(id: u16) -> Value {
@@ -632,19 +638,6 @@ impl PathCheck {
         Ok(())
     }
 }
-// Report only the audio SSRC. Its RTP clock runs at 48 kHz and RTCP
-// expresses the fraction lost in units of 1/256, even during a camera call.
-fn quality(packet: &[u8], ssrc: u32, crypto: &Encryption, next: &mut Instant) -> Option<Status> {
-    if !matches!(packet.get(1), Some(200 | 201)) || Instant::now() < *next {
-        return None;
-    }
-    let report = crypto.feedback(packet, ssrc)?;
-    let jitter_ms = report.jitter?.saturating_add(24) / 48;
-    let loss = report.loss?;
-    *next = Instant::now() + Duration::from_secs(1);
-    Some(Status::Quality { jitter_ms, loss })
-}
-
 /// The media path's round trip, as Discord's own clients show it: a UDP keepalive timed until
 /// the voice server's answer, which carries the same sequence number. The signaling heartbeat
 /// can take a much slower route, so it is shown only while keepalives go unanswered.
@@ -890,7 +883,6 @@ pub(crate) async fn run(
     let mut udp_ping_sequence = 0;
     let mut udp_failures = UdpFailures::default();
     let mut udp_ping = UdpPing::default();
-    let mut next_quality = Instant::now();
     let mut path = PathCheck { external: None, until: None, next_probe: Instant::now() };
     let mut discovering = false;
     let mut discovery_deadline = Instant::now();
@@ -912,6 +904,7 @@ pub(crate) async fn run(
     let mut resume_attempts = 0u8;
     let mut heard = false;
     let mut speaking_now = false;
+    let mut speaking_priority = false;
     let mut silence = 0u8;
     let mut encoder = opus_encoder()?;
     let mut encoder_bitrate = OPUS_BITRATE;
@@ -1070,9 +1063,6 @@ pub(crate) async fn run(
                     for _ in 0..256 {
                         let Ok(length) = socket.try_recv(&mut packet) else { break };
                         path.arrived(&packet[..length], ssrc, crypto)?;
-                        if let Some(sample) = quality(&packet[..length], ssrc, crypto, &mut next_quality) {
-                            emit(sample);
-                        }
                         if let Some(ms) = udp_ping.arrived(Instant::now(), &packet[..length]) {
                             emit(Status::Ping(ms));
                             continue;
@@ -1294,12 +1284,13 @@ pub(crate) async fn run(
                 capture_at = now;
                 capture_enabled = enabled;
                 capture_reset = false;
+                let ptm = crate::settings::push_to_mute_on();
                 let latest = if waiting {
                     capture_pacer.preview(&capture)
                 } else {
-                    capture_pacer.next(&capture, enabled && !control.muted && !control.deafened, stalled)
+                    capture_pacer.next(&capture, enabled && !control.muted && !control.deafened && !ptm, stalled)
                 };
-                local_activity = if (enabled || waiting) && !control.muted && !control.deafened && !stalled {
+                local_activity = if (enabled || waiting) && !control.muted && !control.deafened && !ptm && !stalled {
                     let energy = latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s * s).sum());
                     // The speaking indicator follows the send gate's sensitivity; with the
                     // automatic one, or a soundboard sound through the mic, whatever the gate
@@ -1313,10 +1304,14 @@ pub(crate) async fn run(
                 } else {
                     0
                 };
-                let active = enabled && !control.muted && !control.deafened && latest.is_some();
-                if active && !speaking_now {
-                    json_send(&mut ws, speaking(true, ssrc)).await?;
-                    speaking_now = true;
+                let active = enabled && !control.muted && !control.deafened && !ptm && latest.is_some();
+                if active {
+                    let want_priority = crate::settings::priority_speaker();
+                    if !speaking_now || speaking_priority != want_priority {
+                        json_send(&mut ws, speaking(true, want_priority, ssrc)).await?;
+                        speaking_now = true;
+                        speaking_priority = want_priority;
+                    }
                 }
                 if !active && speaking_now && silence == 0 {
                     silence = TRAILING_SILENCE_FRAMES;
@@ -1349,8 +1344,9 @@ pub(crate) async fn run(
                     }
                     sequence = sequence.wrapping_add(1);
                     if !active && silence == 0 {
-                        json_send(&mut ws, speaking(false, ssrc)).await?;
+                        json_send(&mut ws, speaking(false, false, ssrc)).await?;
                         speaking_now = false;
+                        speaking_priority = false;
                     }
                     if active {
                         silence = 0;
@@ -1426,9 +1422,6 @@ pub(crate) async fn run(
                 }
                 let Some(crypto) = &encryption else { continue };
                 path.arrived(&packet[..length], ssrc, crypto)?;
-                if let Some(sample) = quality(&packet[..length], ssrc, crypto, &mut next_quality) {
-                    emit(sample);
-                }
                 if let Some(ms) = udp_ping.arrived(Instant::now(), &packet[..length]) {
                     emit(Status::Ping(ms));
                     continue;
@@ -1566,7 +1559,7 @@ pub(crate) async fn run(
                                 encryption = Some(Encryption::new(&key));
                                 secured_at = Some(Instant::now());
                                 // Register the audio SSRC without sending media.
-                                json_send(&mut ws, speaking(false, ssrc)).await?;
+                                json_send(&mut ws, speaking(false, false, ssrc)).await?;
                                 if !dave.transport_only() {
                                     send(&mut ws, Message::Binary(dave.key_package()?.into())).await?;
                                 }
@@ -1687,8 +1680,9 @@ pub(crate) async fn run(
                                 if !resuming {
                                     return Err("Unexpected voice resumption");
                                 }
-                                json_send(&mut ws, speaking(false, ssrc)).await?;
+                                json_send(&mut ws, speaking(false, false, ssrc)).await?;
                                 speaking_now = false;
+                                speaking_priority = false;
                                 silence = 0;
                                 resuming = false;
                                 if let Some(socket) = &udp {
@@ -1943,11 +1937,15 @@ mod tests {
             json!({"op":1,"d":{"protocol":"udp","data":{"address":"203.0.113.9","port":4000,"mode":"aead_xchacha20_poly1305_rtpsize"},"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":true,"decode":true}]}})
         );
         assert_eq!(
-            speaking(true, 42),
+            speaking(true, false, 42),
             json!({"op":5,"d":{"speaking":1,"delay":0,"ssrc":42}})
         );
         assert_eq!(
-            speaking(false, 42),
+            speaking(true, true, 42),
+            json!({"op":5,"d":{"speaking":5,"delay":0,"ssrc":42}})
+        );
+        assert_eq!(
+            speaking(false, false, 42),
             json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":42}})
         );
         assert_eq!(

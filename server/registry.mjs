@@ -61,12 +61,16 @@ export async function ownerOf(secret) {
  */
 export function afterHello(row, owner, now) {
   const mine = row?.owner != null && row.owner === owner;
-  // No row, or a hidden one that isn't yours: a new row. A hidden row is
-  // never shown again, or even shown to exist, for anyone but its owner, so
-  // a hello can't find out that someone turned the badge off.
-  if (!row || (row.hidden && !mine)) return { joined: now, seen: now, hidden: false, owner };
+  // No row: create a new one.
+  if (!row) return { joined: now, seen: now, hidden: false, owner };
   // Yours, or nobody's yet (from before rows had owners): the first secret claims it.
-  if (mine || row.owner == null) return { ...row, seen: now, hidden: false, owner: row.owner ?? owner };
+  if (mine || (row.owner == null && !row.hidden)) return { ...row, seen: now, hidden: false, owner: row.owner ?? owner };
+  // A hidden row (opt-out) belongs to its owner and cannot be hijacked back
+  // into public visibility by someone else before CLAIMABLE_AFTER expires.
+  if (row.hidden) {
+    if (owner != null && now - row.seen > CLAIMABLE_AFTER) return { joined: now, seen: now, hidden: false, owner };
+    return FORBIDDEN;
+  }
   // Someone else's, but nobody has said hello for it in 30 days (a RustCord
   // reinstalled, or moved to another PC): the first secret since claims it.
   if (owner != null && now - row.seen > CLAIMABLE_AFTER) return { ...row, seen: now, owner };
@@ -79,17 +83,21 @@ export function afterHello(row, owner, now) {
  *
  * @param {Row | null} row
  * @param {string | null} owner
+ * @param {number} [now]
  * @returns {Row | null | typeof FORBIDDEN}
  */
-export function afterBye(row, owner) {
+export function afterBye(row, owner, now = Math.floor(Date.now() / 1000)) {
   if (!row) return null;
   const mine = row.owner != null && row.owner === owner;
   // Yours, or nobody's yet: hidden, and the first secret claims it, so the
   // badge comes back with its date when that RustCord turns it on again.
   if (mine || row.owner == null) return { ...row, hidden: true, owner: row.owner ?? owner };
-  // Someone else's: a hidden one answers as if there were no row; a shown one
-  // (anyone can look it up anyway) says no.
-  return row.hidden ? null : FORBIDDEN;
+  // Someone else's: a hidden one answers as if there were no row.
+  if (row.hidden) return null;
+  // Stale row (e.g. user reinstalled OS or switched PC and opted out): allow
+  // claiming it as hidden after CLAIMABLE_AFTER instead of locking them out.
+  if (owner != null && now - row.seen > CLAIMABLE_AFTER) return { ...row, hidden: true, owner };
+  return FORBIDDEN;
 }
 
 function json(body, status = 200) {
@@ -136,7 +144,7 @@ export async function handle(request, store, now = Math.floor(Date.now() / 1000)
   if (secret !== undefined && (typeof secret !== "string" || !KEY.test(secret))) return json({ error: "bad secret" }, 400);
   const owner = secret === undefined ? null : await ownerOf(secret);
   const row = await store.get(key);
-  const next = pathname === "/v1/hello" ? afterHello(row, owner, now) : afterBye(row, owner);
+  const next = pathname === "/v1/hello" ? afterHello(row, owner, now) : afterBye(row, owner, now);
   if (next === FORBIDDEN) return json({ error: "this row belongs to another RustCord" }, 403);
   if (next) await store.put(key, next);
   // No change (a bye for a row that isn't there or is hidden) answers like a

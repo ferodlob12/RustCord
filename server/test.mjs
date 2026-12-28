@@ -57,17 +57,30 @@ test("a row belongs to the first secret: no other can say hello for it or hide i
   assert.ok(!JSON.stringify([...store.rows.values()]).includes(MINE));
 });
 
-test("a hidden row can't be found out or brought back by anyone else", async () => {
+test("a hidden row can't be brought back by anyone else until CLAIMABLE_AFTER", async () => {
   const store = memoryStore();
   await call(store, 1000, "/v1/hello", { key: A, secret: MINE });
   await call(store, 2000, "/v1/bye", { key: A, secret: MINE });
   // Someone else's bye answers as it would for a key with no row.
   assert.deepEqual(await call(store, 2100, "/v1/bye", { key: A, secret: THEIRS }), await call(store, 2100, "/v1/bye", { key: C, secret: THEIRS }));
-  // Their hello makes a new row, as for anyone without one: the old date isn't shown.
-  assert.deepEqual((await call(store, 2200, "/v1/hello", { key: A, secret: THEIRS })).users[A], [2200, 2200]);
-  // Rows from before owners existed, hidden, start over the same way.
+  // Their hello cannot hijack and re-enable an opted-out row before CLAIMABLE_AFTER.
+  assert.equal((await handle(post("/v1/hello", { key: A, secret: THEIRS }), store, 2200)).status, 403);
+  assert.deepEqual((await call(store, 2201, "/v1/lookup", { keys: [A] })).users, {});
+  // Hidden rows from before owners existed are likewise protected until CLAIMABLE_AFTER.
   const old = memoryStore(new Map([[B, { joined: 500, seen: 600, hidden: true, owner: null }]]));
-  assert.deepEqual((await call(old, 2300, "/v1/hello", { key: B, secret: THEIRS })).users[B], [2300, 2300]);
+  assert.equal((await handle(post("/v1/hello", { key: B, secret: THEIRS }), old, 2300)).status, 403);
+  // After CLAIMABLE_AFTER passes without activity, a new secret may claim it.
+  const later = 1001 + CLAIMABLE_AFTER;
+  assert.deepEqual((await call(store, later, "/v1/hello", { key: A, secret: THEIRS })).users[A], [later, later]);
+});
+
+test("a stale active row can be opted out via bye after CLAIMABLE_AFTER", async () => {
+  const store = memoryStore();
+  await call(store, 1000, "/v1/hello", { key: A, secret: MINE });
+  assert.equal((await handle(post("/v1/bye", { key: A, secret: THEIRS }), store, 1000 + CLAIMABLE_AFTER)).status, 403);
+  const later = 1001 + CLAIMABLE_AFTER;
+  assert.deepEqual(await call(store, later, "/v1/bye", { key: A, secret: THEIRS }), { now: later, users: {} });
+  assert.deepEqual((await call(store, later + 1, "/v1/lookup", { keys: [A] })).users, {});
 });
 
 test("rows from before owners existed are claimed by the first secret", async () => {

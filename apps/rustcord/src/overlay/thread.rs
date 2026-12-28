@@ -31,6 +31,8 @@ pub enum Cmd {
     /// A picture, sent once (premultiplied, round where it should be).
     Image(ImageKey, Arc<egui::ColorImage>),
     Unlock(bool),
+    /// Unlock the overlay and focus its chat message box.
+    FocusChat,
 }
 
 /// What the overlay tells RustCord.
@@ -190,6 +192,8 @@ pub struct Core<P: Platform> {
     keyboard: bool,
     /// The system wouldn't give the overlay the keyboard (until it locks).
     refused: bool,
+    /// Focus the overlay chat box on the next frame (from Activate Overlay Chat).
+    focus_chat: bool,
     /// The pointer's egui cursor, as the last frame wanted it.
     pub cursor: egui::CursorIcon,
 }
@@ -214,6 +218,7 @@ impl<P: Platform> Core<P> {
             fullscreen: false,
             keyboard: false,
             refused: false,
+            focus_chat: false,
             cursor: egui::CursorIcon::Default,
         }
     }
@@ -252,6 +257,11 @@ impl<P: Platform> Core<P> {
                 self.request_frame();
             }
             Cmd::Unlock(on) => self.set_unlocked(on),
+            Cmd::FocusChat => {
+                self.focus_chat = true;
+                self.set_unlocked(true);
+                self.request_frame();
+            }
         }
     }
 
@@ -354,6 +364,12 @@ impl<P: Platform> Core<P> {
         let mut out = ui::Output::default();
         let Gui { ctx, state, images, .. } = gui;
         let image = |key: ImageKey| images.get(&key).map(egui::TextureHandle::id);
+        if self.focus_chat {
+            if let Some(chat) = &model.chat {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(("overlay_chat_box", chat.channel.0))));
+            }
+            self.focus_chat = false;
+        }
         let input = ui::Input { model: &model, unlocked, image: &image, now, refused: self.refused, fullscreen: self.fullscreen };
         let full = ctx.run(raw, |ctx| out = ui::show(ctx, state, &input));
         gui.textures.set(&full.textures_delta);

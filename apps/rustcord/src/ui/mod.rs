@@ -4,9 +4,7 @@ mod badge_notice;
 mod call;
 pub(crate) mod call_popout;
 mod chat;
-mod code_view;
-mod conversation;
-pub(crate) mod picture_editor;
+pub(crate) use chat::over_limit;
 pub(crate) mod chat_cache;
 mod chat_placeholder;
 pub mod emoji_frecency;
@@ -23,10 +21,6 @@ mod forward_source;
 pub(crate) mod friends;
 pub(crate) mod context_apps;
 pub mod friend_nickname;
-mod vencord_extras;
-pub mod person_look;
-mod picture_text;
-pub mod theme_builder;
 pub mod pin_dms;
 pub mod follow;
 pub mod voice_status;
@@ -42,8 +36,6 @@ mod members;
 mod mentions;
 pub mod message_keys;
 mod plugin_page;
-mod plugin_profiles;
-mod plugin_use;
 pub mod plugin_search;
 pub mod search;
 pub mod select;
@@ -51,15 +43,7 @@ pub mod motion;
 pub mod message_motion;
 pub mod press;
 mod popups;
-mod user_history;
-mod new_guild_settings;
-mod message_log;
-pub(crate) mod own_look;
-mod rpc_profiles;
 mod media_viewer;
-mod gallery;
-mod chat_export;
-mod image_zoom;
 pub mod process_viewer;
 mod profile;
 pub use profile::ReplySource;
@@ -74,7 +58,7 @@ pub use server::new_channel_name_id;
 mod server_settings;
 pub mod tag_badges;
 pub mod guild_badge;
-pub mod home_button;
+mod home_button;
 pub mod favorites;
 mod staff;
 pub mod stage;
@@ -86,7 +70,6 @@ mod system_lines;
 pub mod emoji_popout;
 pub mod expression_favorites;
 mod gif_star;
-pub(crate) mod gif_folders;
 pub mod inbox;
 pub use guild_badge::GuildBadge;
 pub mod tag_adopt;
@@ -95,27 +78,17 @@ pub(crate) mod nitro;
 mod nitro_home;
 mod nitro_settings;
 mod nitro_subscriber;
-pub mod notify_sounds;
 mod gradient;
 mod role_style;
 mod settings_icons;
-mod backup;
-mod palette;
 mod shortcuts;
 mod brand_icons;
 pub mod sidebar;
 mod slash;
 mod typing_dots;
 mod typing_fx;
-pub mod typing_style;
-pub mod speaking_ring;
-pub mod friend_list_tools;
-pub mod folder_icon;
-pub mod window_layouts;
 pub mod ui_theme;
 pub mod app_icon;
-pub mod own_icon;
-pub mod easter_eggs;
 mod dock;
 pub mod layout;
 pub mod voice_menu;
@@ -125,7 +98,6 @@ pub mod standing;
 pub mod soundboard;
 pub mod badges;
 pub mod invite;
-pub mod gift_card;
 pub mod invite_card;
 mod store;
 pub mod switch_accounts;
@@ -187,18 +159,15 @@ fn split_grip_id() -> egui::Id {
     egui::Id::new("thread_split_grip")
 }
 
-/// The channel list's grip.
-fn sidebar_grip_id() -> egui::Id {
-    egui::Id::new("channel_sidebar_grip")
-}
-
-/// The grip of a column's edge over `band`, placed after the channel's
-/// contents so that it is on top of them, as in Discord: egui's own grip of a
-/// resizable panel lay under the channel, whose scroll bar ends at that edge
-/// and took the drag (the list scrolled instead).
-fn edge_grip(ctx: &egui::Context, id: egui::Id, band: Rect) {
-    let ui = Ui::new(ctx.clone(), egui::LayerId::background(), id.with("ui"), egui::UiBuilder::new().max_rect(band));
-    let grip = ui.interact(band, id, Sense::drag());
+/// The grip on the split thread's edge (`edge`: the thread's panel), placed
+/// after the channel's contents so that it is on top of them, as in Discord:
+/// egui's own grip of a resizable panel lay under the channel, whose scroll
+/// bar ends at that edge and took the drag (the list scrolled instead).
+fn split_grip(ctx: &egui::Context, edge: Rect) {
+    let grab = ctx.style().interaction.resize_grab_radius_side;
+    let band = Rect::from_x_y_ranges(edge.left() - grab..=edge.left() + grab, edge.y_range());
+    let ui = Ui::new(ctx.clone(), egui::LayerId::background(), split_grip_id().with("ui"), egui::UiBuilder::new().max_rect(band));
+    let grip = ui.interact(band, split_grip_id(), Sense::drag());
     if grip.hovered() || grip.dragged() {
         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
@@ -215,6 +184,50 @@ pub const USER_PANEL_SPACE: f32 = 72.0;
 impl RustCord {
     /// Discord-style title bar: where you are in the middle, window buttons on
     /// the right; drag to move, double-click to maximise.
+    /// Top connection status banner when disconnected, reconnecting, or failed.
+    fn connection_notice_ui(&mut self, ctx: &egui::Context) -> bool {
+        if self.screen != Screen::Main || self.demo {
+            return false;
+        }
+        use crate::app::ConnState;
+        let t = self.theme.clone();
+        let (state_key, fill, msg): (u8, Color32, String) = match &self.conn {
+            ConnState::Online | ConnState::Connecting => {
+                ctx.data_mut(|d| d.remove::<u8>(egui::Id::new("conn_notice_dismissed")));
+                return false;
+            }
+            ConnState::Reconnecting(reason) => {
+                let text = if reason.is_empty() {
+                    crate::i18n::tr("Reconnecting…").to_string()
+                } else {
+                    crate::i18n::trf("Reconnecting… ({reason})", &[("reason", &reason)])
+                };
+                (1, Color32::from_rgb(0xb8, 0x6b, 0x00), text)
+            }
+            ConnState::Failed(reason) => {
+                let text = if reason.is_empty() {
+                    crate::i18n::tr("Connection failed").to_string()
+                } else {
+                    crate::i18n::trf("Connection failed: {reason}", &[("reason", &reason)])
+                };
+                (2, t.danger, text)
+            }
+            ConnState::Offline if self.store.me.is_some() => (3, Color32::from_rgb(0x4e, 0x50, 0x58), crate::i18n::tr("You are offline").to_string()),
+            ConnState::Offline => return false,
+        };
+        let dismiss_id = egui::Id::new("conn_notice_dismissed");
+        if ctx.data(|d| d.get_temp::<u8>(dismiss_id)) == Some(state_key) {
+            return false;
+        }
+        let answer = voice_notice::nagbar(ctx, &t, "connection_notice", (fill, Color32::WHITE), crate::style::rgba(255, 255, 255, 40), &msg, Some(crate::i18n::tr("Reconnect")));
+        if answer.action {
+            self.refresh(ctx);
+        } else if answer.dismiss {
+            ctx.data_mut(|d| d.insert_temp(dismiss_id, state_key));
+        }
+        true
+    }
+
     pub fn title_bar(&mut self, ctx: &egui::Context) {
         let t = self.theme.clone();
         let location: Option<(Option<String>, String)> = match self.screen {
@@ -256,10 +269,8 @@ impl RustCord {
                 // Nor under a tiling window manager (Linux), which has no use for them.
                 let own_buttons = if cfg!(target_os = "macos") || self.native_frame || !crate::window_buttons::shown(self.prefs.window_buttons) { 0 } else { 3 };
                 for (tip, cmd) in [("Close", 0), (if maximized { "Restore" } else { "Maximize" }, 1), ("Minimize", 2)].into_iter().take(own_buttons) {
-                    // (Discord's are 36 px apart; Close goes on to the window's edge.)
-                    let w = if cmd == 0 { 38.0 } else { 36.0 };
-                    let r = Rect::from_min_max(pos2(x - w, bar.top()), pos2(x, bar.bottom()));
-                    x -= w;
+                    let r = Rect::from_min_max(pos2(x - 46.0, bar.top()), pos2(x, bar.bottom()));
+                    x -= 46.0;
                     let b = ui.interact(r, egui::Id::new(("window_btn", cmd)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if b.hovered() {
                         ui.painter().rect_filled(r, 0.0, if cmd == 0 { Color32::from_rgb(0xda, 0x37, 0x3c) } else { t.bg_hover });
@@ -279,26 +290,19 @@ impl RustCord {
                 // Help and Inbox, left of the window buttons.
                 let mut open_inbox = None;
                 if main {
-                    // A line between them and the window buttons.
-                    if own_buttons > 0 {
-                        x -= 6.5;
-                        ui.painter().vline(x, bar.center().y - 9.0..=bar.center().y + 9.0, Stroke::new(1.0_f32, t.border_subtle));
-                        x -= 9.0;
-                    }
-                    x -= 4.0;
+                    x -= 8.0;
                     for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1)] {
                         let r = Rect::from_center_size(pos2(x - 14.0, bar.center().y), vec2(28.0, 24.0));
-                        x -= 36.0;
+                        x -= 32.0;
                         let b = ui.interact(r, egui::Id::new(("title_tool", which)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let active = which == 1 && self.inbox.is_some();
                         if b.hovered() || active {
                             ui.painter().rect_filled(r, 4.0, t.bg_hover);
                         }
-                        // (A shade darker than the window buttons, as Discord's.)
-                        let c = if b.hovered() || active { t.header_primary } else { t.interactive_normal.gamma_multiply(0.86) };
+                        let c = if b.hovered() || active { t.header_primary } else { t.interactive_normal };
                         // (Inbox notices hang from the Inbox button, which pulses for each.)
                         let grow = if which == 1 { self.toasts.inbox_button(r) } else { 1.0 };
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon_font(17.0 * grow), c);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0 * grow), c);
                         if b.on_hover_text(crate::i18n::tr(tip)).clicked() {
                             if which == 0 {
                                 ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com"));
@@ -374,31 +378,41 @@ impl RustCord {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
                 }
-                // Where you are, centred.
+                // Where you are, centred within the free space between the left and right controls.
                 // Discord: 14 px medium, a 16 px icon (4 px corners) 8 px before it.
                 if let Some((icon_url, label)) = location {
-                    let galley = ui.painter().layout_no_wrap(label, crate::style::medium(14.0), t.text_normal);
-                    let w = galley.size().x + if icon_url.is_some() { 24.0 } else { 0.0 };
-                    let mut pos = pos2(bar.center().x - w / 2.0, bar.center().y);
-                    if let Some(u) = icon_url {
-                        let r = Rect::from_center_size(pos2(pos.x + 8.0, pos.y), vec2(16.0, 16.0));
-                        if let Some(a) = u.strip_prefix("acronym:") {
-                            ui.painter().rect_filled(r, 4.0, Color32::from_rgb(15, 15, 29));
-                            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, a, crate::style::medium(6.0), t.text_normal);
-                        } else if let Some(g) = u.strip_prefix("glyph:") {
-                            paint_icon(ui.painter(), r, g, t.interactive_normal);
-                        } else if u == "discover:" {
-                            egui::Image::new(add_server::tinted_svg("title-discover", add_server::RAIL_DISCOVER, t.interactive_normal)).paint_at(ui, r);
-                        } else if u == "logo:" {
-                            let c = t.interactive_normal;
-                            let rgb = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
-                            egui::Image::new(brand_icons::discord_logo(rgb)).paint_at(ui, r);
-                        } else {
-                            egui::Image::new(u).rounding(4.0).paint_at(ui, r);
+                    let min_x = left + 8.0;
+                    let max_x = (x - 8.0).max(min_x);
+                    let max_w = (max_x - min_x).max(0.0);
+                    let icon_w = if icon_url.is_some() { 24.0 } else { 0.0 };
+                    let text_max_w = (max_w - icon_w).max(0.0);
+                    if text_max_w >= 8.0 {
+                        let mut job = egui::text::LayoutJob::simple_singleline(label, crate::style::medium(14.0), t.text_normal);
+                        job.wrap = egui::text::TextWrapping { max_width: text_max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let w = (galley.size().x + icon_w).min(max_w);
+                        let mut pos = pos2((bar.center().x - w / 2.0).clamp(min_x, (max_x - w).max(min_x)), bar.center().y);
+                        if let Some(u) = icon_url {
+                            let r = Rect::from_center_size(pos2(pos.x + 8.0, pos.y), vec2(16.0, 16.0));
+                            if let Some(a) = u.strip_prefix("acronym:") {
+                                let tile_bg = if t.light { t.bg_hover } else { Color32::from_rgb(15, 15, 29) };
+                                ui.painter().rect_filled(r, 4.0, tile_bg);
+                                ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, a, crate::style::medium(6.0), t.text_normal);
+                            } else if let Some(g) = u.strip_prefix("glyph:") {
+                                paint_icon(ui.painter(), r, g, t.interactive_normal);
+                            } else if u == "discover:" {
+                                egui::Image::new(add_server::tinted_svg("title-discover", add_server::RAIL_DISCOVER, t.interactive_normal)).paint_at(ui, r);
+                            } else if u == "logo:" {
+                                let c = t.interactive_normal;
+                                let rgb = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
+                                egui::Image::new(brand_icons::discord_logo(rgb)).paint_at(ui, r);
+                            } else {
+                                egui::Image::new(u).rounding(4.0).paint_at(ui, r);
+                            }
+                            pos.x += 24.0;
                         }
-                        pos.x += 24.0;
+                        ui.painter().with_clip_rect(Rect::from_min_max(pos2(min_x, bar.top()), pos2(max_x, bar.bottom()))).galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
                     }
-                    ui.painter().galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
                 }
             });
         self.resize_edges(ctx);
@@ -522,9 +536,9 @@ impl RustCord {
         // A Discover preview opened once it arrives, or left for elsewhere.
         self.discover_tick();
         // Notices sit above the channel list and chat, right of the server list.
-        let notice = self.voice_notice_shown();
+        let notice = self.connection_notice_ui(ctx);
+        let notice = self.voice_notice_shown() || notice;
         self.voice_notice_ui(ctx);
-        let notice = (!notice && self.safe_mode_notice_ui(ctx)) || notice;
         let notice = self.preview_bar(ctx) || notice;
         self.view_as_notice_ui(ctx);
         let viewing_as = self.store.view_as.is_some_and(|(g, _)| self.current_guild == Some(g));
@@ -546,13 +560,16 @@ impl RustCord {
         // so the user panel under it keeps room for its buttons.)
         let least = if horizontal { SIDEBAR_MIN } else { SIDEBAR_MIN - GUILD_BAR };
         let saved = (self.prefs.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX) - GUILD_BAR).max(least);
-        // The edge has a grip of RustCord's own, beside the list's scroll bar
-        // rather than over it (see `edge_grip`); its last drag is read here so
-        // that the column follows the pointer in the same frame.
-        let grip = ctx.read_response(sidebar_grip_id());
-        let dropped = grip.as_ref().is_some_and(|r| r.drag_stopped());
-        let dragged = grip.filter(|r| r.dragged()).and_then(|r| r.interact_pointer_pos()).map(|p| (p.x - ctx.available_rect().left()).clamp(least, SIDEBAR_MAX - GUILD_BAR).round());
-        let width = dragged.unwrap_or(saved);
+        // The saved width is the truth: egui keeps the panel's last rect and
+        // shrinks it for good whenever the window is momentarily smaller
+        // (minimised, hidden to the tray, the first frames of a start), so
+        // unless the edge is being dragged the panel is put back to it.
+        let panel_id = egui::Id::new("channel_sidebar");
+        let (dragging, dropped) = ctx.read_response(panel_id.with("__resize")).map_or((false, false), |r| (r.dragged(), r.drag_stopped()));
+        if !dragging {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(saved, 0.0));
+            ctx.data_mut(|d| d.insert_persisted(panel_id, egui::containers::panel::PanelState { rect }));
+        }
         // An application's page takes the channel list's place too, as in
         // Discord (the user panel keeps its width over it), and so does a
         // new member's onboarding (with no user panel).
@@ -563,23 +580,25 @@ impl RustCord {
             let left = ctx.available_rect();
             Rect::from_min_size(left.min, vec2(0.0, left.height()))
         } else {
-            let sidebar = SidePanel::left("channel_sidebar")
-                .exact_width(width)
-                .resizable(false)
+            let sidebar = SidePanel::left(panel_id)
+                .default_width(saved)
+                .width_range(least..=(SIDEBAR_MAX - GUILD_BAR))
+                .resizable(true)
                 .show_separator_line(false)
                 .frame(Frame::none().fill(fill(t.bg_secondary)))
                 .show(ctx, |ui| {
                     let full = ui.max_rect();
                     paint_theme_surface(ctx, ui.painter(), full, 0.0, surface::SIDEBAR, &t);
-                    // Contents in a child that can't widen the panel.
+                    // Contents in a child that can't widen the panel: a resizable
+                    // panel keeps any overflow and would grow every frame.
                     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full).layout(*ui.layout()));
                     inner.set_clip_rect(full.intersect(ui.clip_rect()));
                     self.channel_sidebar(&mut inner);
                     ui.advance_cursor_after_rect(full);
                 });
             // Only a drag of the edge changes the width; saved when it's let go.
-            if let Some(width) = dragged {
-                self.prefs.sidebar_width = width + GUILD_BAR;
+            if dragging {
+                self.prefs.sidebar_width = (sidebar.response.rect.width() + GUILD_BAR).round();
             }
             if dropped {
                 crate::features::save_prefs(self.config_dir.as_deref(), &self.prefs);
@@ -602,6 +621,7 @@ impl RustCord {
                 .resizable(false)
                 .frame(Frame::none().fill(t.bg_primary))
                 .show(ctx, |ui| self.search_panel(ui));
+            self.search_filters_ui(ctx);
         } else if self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) {
             // (Under a colour theme, its gradient: Discord's chat background.)
             SidePanel::right("new_thread")
@@ -617,7 +637,7 @@ impl RustCord {
             // in Discord: 450 px at least, leaving the channel 315.
             let most = (ctx.screen_rect().width() - 315.0).max(450.0);
             // Its edge is dragged with a grip of RustCord's own, placed over
-            // the channel (see `edge_grip`); its last drag is read here so
+            // the channel (see `split_grip`); its last drag is read here so
             // that the panel follows the pointer in the same frame.
             let right = ctx.available_rect().right();
             let mut width = ctx.data(|d| d.get_temp::<f32>(split_grip_id())).unwrap_or(450.0);
@@ -640,9 +660,6 @@ impl RustCord {
                 });
             split_edge = Some(panel.response.rect);
         }
-        // The search's Filters window: from its results, or from the list
-        // under the search box ("More filters") before any search.
-        self.search_filters_ui(ctx);
         self.perf.add("right panel", start);
         let start = std::time::Instant::now();
         CentralPanel::default()
@@ -667,12 +684,8 @@ impl RustCord {
                     self.chat_ui(ui)
                 }
             });
-        let grab = ctx.style().interaction.resize_grab_radius_side;
         if let Some(edge) = split_edge {
-            edge_grip(ctx, split_grip_id(), Rect::from_x_y_ranges(edge.left() - grab..=edge.left() + grab, edge.y_range()));
-        }
-        if !full_page {
-            edge_grip(ctx, sidebar_grip_id(), Rect::from_x_y_ranges(sidebar_rect.right() - 1.0..=sidebar_rect.right() + grab, sidebar_rect.y_range()));
+            split_grip(ctx, edge);
         }
         self.perf.add("chat", start);
 
@@ -720,7 +733,6 @@ impl RustCord {
         self.follow_ui(ctx);
         self.update_confirm_ui(ctx);
         self.friend_nickname_ui(ctx);
-        self.person_look_ui(ctx);
         self.pin_dms_ui(ctx);
         self.voice_status_ui(ctx);
         self.hide_own_video_alert_ui(ctx);
@@ -783,7 +795,6 @@ impl RustCord {
         self.tag_popout_ui(ctx);
         self.tag_adopt_ui(ctx);
         self.sticker_popout_ui(ctx);
-        self.sound_dialog_ui(ctx);
         self.emoji_popout_ui(ctx);
         self.super_reaction_dialogs_ui(ctx);
         self.server_dialog_ui(ctx);
@@ -795,8 +806,6 @@ impl RustCord {
         self.fetch_wanted_badges();
         self.fetch_wanted_registry();
         self.media_viewer_ui(ctx);
-        self.code_window(ctx);
-        self.chat_export_ui(ctx);
         if self.call_popout.is_none() {
             self.camera_confirm_ui(ctx);
         }
@@ -1211,7 +1220,7 @@ fn anim_if(url: &str, play: bool) -> String {
         }
     } else {
         // (The same file the player fetches: one download for both.)
-        format!("{}#still", crate::video::clip_key(base))
+        format!("{base}#still")
     };
     if !play {
         return still;
@@ -2129,18 +2138,42 @@ pub fn menu_media(ctx: &egui::Context) -> Option<(String, String)> {
 pub fn media_image(ui: &mut Ui, url: &str, size: egui::Vec2, rounding: f32, placeholder: Option<&str>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let url = chat_anim(ui, rect, url);
-    let ready = matches!(egui::Image::new(url.as_str()).load_for_size(ui.ctx(), size), Ok(egui::load::TexturePoll::Ready { .. }));
+    let load = egui::Image::new(url.as_str()).load_for_size(ui.ctx(), size);
     let fade = egui::Id::new(("media_fade", url.as_str()));
-    if ready && vencord_extras::cover_blurred(ui, rect, rounding, placeholder) {
-        return resp;
-    }
-    if ready {
-        let alpha = media_fade_in(ui, fade);
-        if alpha < 1.0 {
-            ui.painter().add(media_stand_in(ui.ctx(), rect, rounding, placeholder));
+    match load {
+        Ok(egui::load::TexturePoll::Ready { .. }) => {
+            let alpha = media_fade_in(ui, fade);
+            if alpha < 1.0 {
+                ui.painter().add(media_stand_in(ui.ctx(), rect, rounding, placeholder));
+            }
+            egui::Image::new(url).rounding(rounding).tint(Color32::WHITE.gamma_multiply(alpha)).paint_at(ui, rect);
+            return resp;
         }
-        egui::Image::new(url).rounding(rounding).tint(Color32::WHITE.gamma_multiply(alpha)).paint_at(ui, rect);
-        return resp;
+        Err(err) => {
+            ui.ctx().data_mut(|d| d.remove::<f64>(fade));
+            let p = ui.painter();
+            p.rect(rect, rounding, crate::style::overlay(0.06), Stroke::new(1.0_f32, crate::style::rgba(218, 55, 60, 120)));
+            let retry_resp = ui.interact(rect, ui.id().with(("media_retry", url.as_str())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let reason = format!("{err}");
+            let tip = crate::i18n::trf("Failed to load image ({e}). Click to retry.", &[("e", &reason)]);
+            a11y(&retry_resp, egui::WidgetType::Button, &tip);
+            let danger = Color32::from_rgb(0xfa, 0x77, 0x7c);
+            if rect.width() >= 96.0 && rect.height() >= 48.0 {
+                let text = crate::i18n::tr("Failed to load");
+                let sub = crate::i18n::tr("Click to retry");
+                let cy = rect.center().y;
+                p.text(pos2(rect.center().x, cy - 8.0), Align2::CENTER_CENTER, text, crate::style::medium(13.0), danger);
+                p.text(pos2(rect.center().x, cy + 10.0), Align2::CENTER_CENTER, sub, FontId::proportional(11.5), crate::style::rgba(200, 200, 210, 210));
+            } else {
+                p.text(rect.center(), Align2::CENTER_CENTER, icon::CIRCLE_INFO, icon_font(rect.height().min(rect.width()).clamp(12.0, 22.0)), danger);
+            }
+            if retry_resp.on_hover_text(tip).clicked() {
+                ui.ctx().forget_image(url.as_str());
+                ui.ctx().request_repaint();
+            }
+            return ui.interact(rect, ui.id().with(("media_failed_noop", url.as_str())), Sense::hover());
+        }
+        Ok(egui::load::TexturePoll::Pending { .. }) => {}
     }
     // (Waiting for it: it fades in when it comes.)
     ui.ctx().data_mut(|d| d.insert_temp(fade, f64::NAN));
@@ -2176,7 +2209,7 @@ fn media_fade_in(ui: &Ui, fade: egui::Id) -> f32 {
 
 /// What stands in for a picture that isn't here (or is fading in): its
 /// blurred preview, or a quiet grey box.
-fn media_stand_in(ctx: &egui::Context, rect: Rect, rounding: impl Into<egui::Rounding>, placeholder: Option<&str>) -> egui::Shape {
+fn media_stand_in(ctx: &egui::Context, rect: Rect, rounding: f32, placeholder: Option<&str>) -> egui::Shape {
     match placeholder.and_then(|p| thumb_texture(ctx, p)) {
         Some(texture) => {
             let mut shape = egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE);
@@ -2262,13 +2295,7 @@ impl SizedOffScreen for egui::Area {
 
 /// Discord's server-icon shape ("blob mask"): a squircle whose corners are
 /// three cubic curves, from its 40 × 40 SVG path, as a convex outline of `r`.
-/// Rounded Corners (Settings → Accessibility) makes them smaller below 100%,
-/// and above it turns the shape into a circle.
 pub fn squircle(r: Rect) -> Vec<egui::Pos2> {
-    let corners = egui::epaint::tessellator::CORNERS.load(std::sync::atomic::Ordering::Relaxed);
-    if corners == 0 {
-        return vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
-    }
     // Top-left corner, from the left edge up to the top edge (units of 40).
     const SEGS: [[(f32, f32); 4]; 3] = [
         [(0.0, 17.4545), (0.0, 11.3449), (0.0, 8.29005), (1.18902, 5.95647)],
@@ -2285,17 +2312,6 @@ pub fn squircle(r: Rect) -> Vec<egui::Pos2> {
         }
     }
     tl.push((17.4545 / 40.0, 0.0));
-    if corners != 100 {
-        let (much, last) = (f32::from(corners) / 100.0, (tl.len() - 1) as f32);
-        for (i, (x, y)) in tl.iter_mut().enumerate() {
-            if much < 1.0 {
-                (*x, *y) = (*x * much, *y * much);
-            } else {
-                let (sin, cos) = (i as f32 / last * std::f32::consts::FRAC_PI_2).sin_cos();
-                (*x, *y) = (egui::lerp(*x..=0.5 - 0.5 * cos, much - 1.0), egui::lerp(*y..=0.5 - 0.5 * sin, much - 1.0));
-            }
-        }
-    }
     let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
     let mut out: Vec<egui::Pos2> = tl.iter().map(|&(x, y)| at(x, y)).collect();
     out.extend(tl.iter().rev().map(|&(x, y)| at(1.0 - x, y)));
@@ -3503,9 +3519,6 @@ pub fn ctx_menu_border(t: &Theme) -> Color32 {
     }
 }
 
-/// Discord's red menu label (Block, Leave, Delete…).
-pub const MENU_DANGER: Color32 = Color32::from_rgb(251, 155, 152);
-
 /// A [`ctx_row`] right slot left empty for a checkbox or radio the caller
 /// paints there (the row is then 36 px tall, like Discord's).
 pub const CTX_CONTROL: &str = "";
@@ -3540,7 +3553,7 @@ pub fn ctx_row(ui: &mut Ui, t: &Theme, left: Option<&str>, label: &str, right: O
     let (fg, icon_c) = if !enabled {
         (t.text_muted.gamma_multiply(0.6), t.text_muted.gamma_multiply(0.6))
     } else if danger {
-        if hovered { (Color32::WHITE, Color32::WHITE) } else { (MENU_DANGER, MENU_DANGER) }
+        if hovered { (Color32::WHITE, Color32::WHITE) } else { (t.controls.critical_text, t.controls.critical_text) }
     } else if hovered {
         (t.header_primary, t.header_primary)
     } else {
@@ -3620,7 +3633,7 @@ mod animation_url_tests {
         );
         assert_eq!(
             anim_if("https://example.com/a.gif", false),
-            "https://example.com/a.gif?#still"
+            "https://example.com/a.gif#still"
         );
     }
 }
@@ -4059,7 +4072,6 @@ mod gif_auto_play_tests {
 
     #[test]
     fn a_gif_that_does_not_play_shows_its_first_frame() {
-        assert_eq!(anim_if("https://example.org/a.gif", false), "https://example.org/a.gif?#still");
         assert_eq!(anim_if("https://cdn.discordapp.com/attachments/1/2/cat.gif?ex=1", false), "https://cdn.discordapp.com/attachments/1/2/cat.gif?ex=1#still");
         assert_eq!(anim_if("https://cdn.discordapp.com/attachments/1/2/cat.png", false), "https://cdn.discordapp.com/attachments/1/2/cat.png");
     }

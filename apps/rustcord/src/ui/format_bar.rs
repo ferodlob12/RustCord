@@ -340,7 +340,15 @@ pub fn floating(ui: &Ui, out: &egui::text_edit::TextEditOutput, id: Id, text: &m
     };
     let top = out.response.rect.intersect(ui.clip_rect()).top();
     let y = focus.top().min(anchor.top()).max(top);
-    let rect = Rect::from_min_size(pos2(x - BAR_W / 2.0, y - 12.0 - BUTTON), vec2(BAR_W, BUTTON));
+    let raw = Rect::from_min_size(pos2(x - BAR_W / 2.0, y - 12.0 - BUTTON), vec2(BAR_W, BUTTON));
+    let screen = ctx.screen_rect().shrink(8.0);
+    let rect = Rect::from_min_size(
+        pos2(
+            raw.left().clamp(screen.left(), (screen.right() - BAR_W).max(screen.left())),
+            raw.top().clamp(screen.top(), (screen.bottom() - BUTTON).max(screen.top())),
+        ),
+        vec2(BAR_W, BUTTON),
+    );
     st.rect = Some(rect);
 
     let pressed = pressed(text, first, last);
@@ -358,7 +366,7 @@ pub fn floating(ui: &Ui, out: &egui::text_edit::TextEditOutput, id: Id, text: &m
             p.rect_stroke(rect.expand(0.5), 4.5, Stroke::new(1.0_f32, rgba(255, 255, 255, 20)));
             p.rect_filled(rect, 4.0, BAR_FILL);
             // The arrow under the middle, over the ring.
-            let c = rect.center_bottom();
+            let c = pos2(x.clamp(rect.left() + 12.0, rect.right() - 12.0), rect.bottom());
             p.add(Shape::convex_polygon(vec![c + vec2(-8.0, -1.0), c + vec2(8.0, -1.0), c + vec2(0.0, 8.0)], BAR_FILL, Stroke::NONE));
             let mut left = rect.left();
             for (i, f) in ALL.into_iter().enumerate() {
@@ -368,7 +376,9 @@ pub fn floating(ui: &Ui, out: &egui::text_edit::TextEditOutput, id: Id, text: &m
                 }
                 let r = Rect::from_min_size(pos2(left, rect.top()), vec2(BUTTON, BUTTON));
                 left += BUTTON;
-                let resp = ui.interact(r, key.with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let tip = crate::i18n::tr(f.tip());
+                let resp = ui.interact(r, key.with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+                super::a11y(&resp, egui::WidgetType::Button, tip);
                 let (on, hot) = (pressed[i], resp.hovered());
                 if on || hot {
                     let fill = if on { rgba(151, 151, 159, 51) } else { rgba(151, 151, 159, 31) };

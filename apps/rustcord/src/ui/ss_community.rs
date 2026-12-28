@@ -139,6 +139,9 @@ struct AccessUi {
 fn access_id(g: Id) -> egui::Id {
     egui::Id::new(("ss_access", g.0))
 }
+pub(super) fn access_dirty_id(g: Id) -> egui::Id {
+    egui::Id::new(("ss_access_dirty", g.0))
+}
 fn tag_verification(g: Id) -> String {
     format!("ss:member-verification:{g}")
 }
@@ -235,6 +238,7 @@ impl RustCord {
         let mut st: AccessUi = ui.data(|d| d.get_temp(sid)).unwrap_or_default();
         if first_frame(ui, "access", g) {
             st = AccessUi::default();
+            ui.ctx().data_mut(|d| d.insert_temp(access_dirty_id(g), false));
             acts.push(run(move |app| app.api(&tag_verification(g), Method::GET, format!("/guilds/{g}/member-verification?with_guild=false"), None)));
         }
         let queued = st.queued.clone();
@@ -297,10 +301,13 @@ impl RustCord {
             rules_editor(ui, t, g, d, new_rule);
         });
 
-        if *d != saved {
+        let dirty = *d != saved;
+        ui.ctx().data_mut(|data| data.insert_temp(access_dirty_id(g), dirty));
+        if dirty {
             let (save, reset) = save_bar(ui, t, busy);
             if reset {
                 *d = saved;
+                ui.ctx().data_mut(|data| data.insert_temp(access_dirty_id(g), false));
             } else if save {
                 match access_plan(v, &saved, d) {
                     Ok((Some(features), form)) => {

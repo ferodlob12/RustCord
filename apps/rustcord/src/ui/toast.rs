@@ -104,6 +104,8 @@ struct Toast {
     kind: ToastKind,
     /// Laid out when it first shows, for this many pixels per point.
     galley: Option<(Arc<Galley>, f32)>,
+    /// True while the pointer rests on it (pauses dismissal).
+    hovered: bool,
 }
 
 /// The toast on screen, or the one leaving it.
@@ -174,7 +176,7 @@ impl Toasts {
         if self.queue.iter().any(|t| t.text == text && t.kind == kind) {
             return;
         }
-        let toast = Toast { text, kind, galley: None };
+        let toast = Toast { text, kind, galley: None, hovered: false };
         if self.current.is_none() {
             self.current = Some(Shown { toast, since: now, timer: now, delayed: false });
         } else {
@@ -244,7 +246,7 @@ impl RustCord {
         let toasts = &mut self.toasts;
         // The one on screen has had its time: it leaves, and the next one
         // waiting (if any) takes its place.
-        if toasts.current.as_ref().is_some_and(|c| now >= c.timer + stay + c.toast.extra_stay()) {
+        if toasts.current.as_ref().is_some_and(|c| !c.toast.hovered && now >= c.timer + stay + c.toast.extra_stay()) {
             let mut gone = toasts.current.take().expect("checked above");
             gone.since = now;
             toasts.leaving = Some(gone);
@@ -257,10 +259,12 @@ impl RustCord {
             return;
         }
         let t = &self.theme;
-        let top = below.unwrap_or_else(|| ctx.screen_rect().top() + super::TITLE_BAR) + OFFSET;
+        let horizontal_offset = if super::ui_theme::current().horizontal() { super::GUILD_BAR } else { 0.0 };
+        let top = below.unwrap_or_else(|| ctx.screen_rect().top() + super::TITLE_BAR + horizontal_offset) + OFFSET;
         let slide = !super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed);
         let ppp = ctx.pixels_per_point();
         let mut animating = false;
+        let mut dismiss_current = false;
         if let Some(l) = toasts.leaving.as_mut() {
             let p = (now - l.since).as_secs_f32() / ANIMATION.as_secs_f32();
             paint(ctx, t, &mut l.toast, top, 1.0 - p, slide, ppp, "toast_leaving");
@@ -270,9 +274,27 @@ impl RustCord {
             let start = if c.delayed { c.since + QUEUE_ENTER_DELAY } else { c.since };
             let p = now.saturating_duration_since(start).as_secs_f32() / ANIMATION.as_secs_f32();
             animating |= p < 1.0;
-            paint(ctx, t, &mut c.toast, top, p.min(1.0), slide, ppp, "toast");
-            if !animating {
+            let rect = paint(ctx, t, &mut c.toast, top, p.min(1.0), slide, ppp, "toast");
+            let was_hovered = c.toast.hovered;
+            let is_hovered = p >= 1.0 && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|at| rect.contains(at));
+            c.toast.hovered = is_hovered;
+            if is_hovered {
+                // Keep the remaining time paused while hovered.
+                let dt = Duration::from_secs_f32(ctx.input(|i| i.stable_dt).clamp(0.0, 0.25));
+                c.timer = (c.timer + dt).min(now);
+                if ctx.input(|i| i.pointer.primary_clicked()) {
+                    dismiss_current = true;
+                }
+            } else if was_hovered || !animating {
                 ctx.request_repaint_after((c.timer + stay + c.toast.extra_stay()).saturating_duration_since(now));
+            }
+        }
+        if dismiss_current {
+            if let Some(mut gone) = toasts.current.take() {
+                gone.since = now;
+                toasts.leaving = Some(gone);
+                toasts.current = toasts.queue.pop_front().map(|toast| Shown { toast, since: now, timer: now, delayed: true });
+                animating = true;
             }
         }
         if animating {
@@ -370,7 +392,7 @@ fn paint_notice(ctx: &egui::Context, t: &crate::style::Theme, n: &mut Notice, bu
 
 /// One toast, `shown` of the way in (0 off screen, 1 in place).
 #[allow(clippy::too_many_arguments)]
-fn paint(ctx: &egui::Context, t: &crate::style::Theme, toast: &mut Toast, top: f32, shown: f32, slide: bool, ppp: f32, id: &'static str) {
+fn paint(ctx: &egui::Context, t: &crate::style::Theme, toast: &mut Toast, top: f32, shown: f32, slide: bool, ppp: f32, id: &'static str) -> Rect {
     let shown = shown.clamp(0.0, 1.0);
     let icon = match toast.kind {
         ToastKind::Message => None,
@@ -425,4 +447,5 @@ fn paint(ctx: &egui::Context, t: &crate::style::Theme, toast: &mut Toast, top: f
     if galley.elided && shown >= 1.0 && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|at| rect.contains(at)) {
         egui::show_tooltip_text(ctx, layer, egui::Id::new(id).with("full"), toast.text.as_str());
     }
+    rect
 }

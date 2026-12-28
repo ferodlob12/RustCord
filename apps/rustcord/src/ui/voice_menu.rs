@@ -104,7 +104,6 @@ enum Act {
     StopStreaming,
     StreamQuality(voice::StreamQuality),
     StreamAudio,
-    StreamStatistics,
     StreamFullscreen(Id),
     /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
     StreamView(Id, f32, bool),
@@ -416,7 +415,7 @@ impl RustCord {
             self.voice_ui.want_devices(ctx);
         }
         let in_call = self.voice.as_ref().is_some_and(|v| v.connected);
-        let level = if in_call && !self.self_mute && !self.self_deaf { voice::call_input_level_db() } else { -100.0 };
+        let level = if in_call && !self.is_self_muted() { voice::call_input_level_db() } else { -100.0 };
         if in_call && matches!(kind, VoiceMenuKind::Input | VoiceMenuKind::CallMic) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -494,7 +493,6 @@ impl RustCord {
             _ => Vec::new(),
         };
         let live = self.go_live.is_some();
-        let statistics = self.voice_ui.prefs.stream_statistics;
         let own_stream = self.own_stream().filter(|_| kind == VoiceMenuKind::OwnStream);
 
         let (pivot, pos) = match kind {
@@ -660,15 +658,12 @@ impl RustCord {
                             if item_row(ui, &t, None, "Stop Watching", false).clicked() {
                                 acts.push(Act::StopWatching(streamer));
                             }
-                            if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
-                                acts.push(Act::StreamStatistics);
-                            }
                             if check_row(ui, &t, "Mute", stream_muted).clicked() {
                                 acts.push(Act::StreamMute(streamer));
                             }
                             separator(ui, &t);
                             let mut v = stream_volume.unwrap_or(100.0);
-                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
+                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, 200.0);
                             if changed || done {
                                 acts.push(Act::StreamVolume(streamer, v, done));
                             }
@@ -705,9 +700,6 @@ impl RustCord {
                             let Some(own) = &own_stream else { return };
                             if item_row(ui, &t, Some(crate::golive::SCREEN), "Stop Streaming", true).clicked() {
                                 acts.push(Act::StopStreaming);
-                            }
-                            if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
-                                acts.push(Act::StreamStatistics);
                             }
                             // (Nothing to change until it has started.)
                             let mut on_quality = false;
@@ -782,12 +774,12 @@ impl RustCord {
                                 }
                                 separator(ui, &t);
                                 let mut v = vol;
-                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
+                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, 200.0);
                                 if changed || done {
                                     acts.push(Act::UserVolume(uid, v, done));
                                 }
                                 if let Some(mut v) = stream_volume {
-                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
+                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, 200.0);
                                     if changed || done {
                                         acts.push(Act::StreamVolume(uid, v, done));
                                     }
@@ -1087,10 +1079,6 @@ impl RustCord {
                 }
                 Act::StreamQuality(quality) => self.set_own_stream_quality(quality),
                 Act::StreamAudio => self.toggle_own_stream_audio(),
-                Act::StreamStatistics => {
-                    self.voice_ui.prefs.stream_statistics = !statistics;
-                    self.voice_ui.changed();
-                }
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
                 Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),

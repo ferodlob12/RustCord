@@ -118,10 +118,14 @@ impl Select {
         let t = theme(ui.ctx());
         let id = ui.make_persistent_id(self.salt);
         let w = self.width.unwrap_or_else(|| ui.available_width()).max(48.0);
+        let label = self.text.text().to_owned();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, self.field_height), Sense::click());
+        super::a11y(&resp, egui::WidgetType::ComboBox, &label);
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        let opening = resp.clicked() && !ui.memory(|m| m.is_popup_open(id));
-        if resp.clicked() {
+        let toggle_key = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let toggled = resp.clicked() || toggle_key;
+        let opening = toggled && !ui.memory(|m| m.is_popup_open(id));
+        if toggled {
             ui.memory_mut(|m| m.toggle_popup(id));
         }
         let open = ui.memory(|m| m.is_popup_open(id));
@@ -129,7 +133,7 @@ impl Select {
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             p.rect_filled(rect, 8.0, field_fill(&t));
-            if open {
+            if open || resp.has_focus() {
                 // Discord's focus ring: 2 px of accent drawn inside the edge.
                 p.rect_stroke(rect.shrink(1.0), 7.0, Stroke::new(2.0_f32, t.accent));
             } else {
@@ -222,8 +226,10 @@ fn option_row(ui: &mut Ui, selected: bool, emoji: Option<&str>, text: WidgetText
     let t = theme(ui.ctx());
     let w = ui.available_width();
     let lead = if emoji.is_some() { 28.0 } else { 0.0 };
+    let label = text.text().to_owned();
     let galley = one_line(ui, &t, text, w - 8.0 - lead - 32.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
+    super::a11y(&resp, egui::WidgetType::Button, &label);
     if ui.is_rect_visible(rect) {
         let fill = if selected {
             t.controls.active
@@ -234,6 +240,9 @@ fn option_row(ui: &mut Ui, selected: bool, emoji: Option<&str>, text: WidgetText
         };
         let p = ui.painter();
         p.rect_filled(rect, 4.0, fill);
+        if resp.has_focus() {
+            p.rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(1.5_f32, t.accent));
+        }
         if let Some(e) = emoji {
             paint_emoji(ui, e, pos2(rect.left() + 8.0, rect.center().y));
         }
@@ -245,7 +254,8 @@ fn option_row(ui: &mut Ui, selected: bool, emoji: Option<&str>, text: WidgetText
     if selected && ui.ctx().data(|d| d.get_temp::<bool>(scroll_flag())).unwrap_or(false) {
         resp.scroll_to_me(Some(egui::Align::Center));
     }
-    if resp.clicked() {
+    let key_activate = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+    if resp.clicked() || key_activate {
         ui.memory_mut(|m| m.close_popup());
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)

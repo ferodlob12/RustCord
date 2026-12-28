@@ -141,6 +141,9 @@ impl RustCord {
             return;
         }
         self.better_sessions_save();
+        if !self.prefs.desktop_notifications || self.store.my_status == "dnd" || self.prefs.streaming_hides(|p| p.streamer_no_notifications) {
+            return;
+        }
         for session in fresh {
             crate::tray::notify(crate::tray::Notification {
                 title: plugin::ID.to_string(),

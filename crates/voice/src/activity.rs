@@ -34,7 +34,6 @@ const KEPT: usize = 3;
 /// each burst of speech is sent 20 ms later for it. With Voice Isolation the last three
 /// frames go out first (60 ms later), because there only a voice opens the gate.
 pub(crate) struct InputGate {
-    effects: crate::effects::Processor,
     remaining: u8,
     gain: f32,
     /// The last frames the gate dropped, oldest first; the newest `kept` of them count.
@@ -46,7 +45,7 @@ pub(crate) struct InputGate {
 }
 impl Default for InputGate {
     fn default() -> Self {
-        Self { effects: Default::default(), remaining: 0, gain: 0.0, previous: [[0.0; 960]; KEPT], kept: 0, lead: 0 }
+        Self { remaining: 0, gain: 0.0, previous: [[0.0; 960]; KEPT], kept: 0, lead: 0 }
     }
 }
 impl InputGate {
@@ -64,9 +63,16 @@ impl InputGate {
             return true;
         };
         let closing = self.remaining > 0;
+        let muted_gate = threshold == i16::MAX;
         let held = threshold == i16::MIN;
         let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
-        if speech != Some(false) && level_db(frame) > threshold {
+        if muted_gate {
+            // Push to Mute / released PTT: close immediately, never reopen even at 0 dBFS.
+            self.remaining = 0;
+        } else if held {
+            // Push to Talk / Priority Hold: stay open even during silence.
+            self.remaining = 10;
+        } else if speech != Some(false) && level_db(frame) > threshold {
             self.remaining = 10;
         } else {
             self.remaining = self.remaining.saturating_sub(1);
@@ -77,7 +83,6 @@ impl InputGate {
             self.previous[KEPT - 1] = *frame;
             self.kept = (self.kept + 1).min(KEPT);
             frame.fill(0.0);
-            self.effects.reset();
             return false;
         }
         // Opening from silence: the ramp goes on the lead-in. Push to Talk sends nothing
@@ -91,9 +96,6 @@ impl InputGate {
         }
         self.kept = 0;
         ramp(&mut self.gain, frame, if open { 1.0 / 240.0 } else { -1.0 / 240.0 });
-        // Never put closed-gate speech into an echo or pitch delay. Apply
-        // the same effects to the lead-in, before adding soundboard audio.
-        self.effects.apply(&mut self.previous[KEPT - self.lead..], frame);
         true
     }
     /// The lead-in frames, oldest first, to send before the one [`InputGate::apply`] just
@@ -216,5 +218,25 @@ mod tests {
         assert_eq!(hold(f32::NAN, 1), 0);
         assert_eq!(hold_at(loud, 0, -55), 10);
         assert_eq!(hold_at(960.0 * 1e-7, 3, -55), 2);
+    }
+
+    #[test]
+    fn input_gate_closes_immediately_on_push_to_mute_and_holds_open_on_ptt() {
+        let mut gate = InputGate::default();
+        // Open the gate with loud speech first.
+        let mut loud = [0.5; 960];
+        assert!(gate.apply(&mut loud, Some(-55), None));
+        // Push to Mute (i16::MAX) drops remaining to 0 and ramps down in a single frame
+        // even with a 0 dBFS signal.
+        let mut full = [1.0; 960];
+        assert!(gate.apply(&mut full, Some(i16::MAX), None));
+        assert!(full[959] == 0.0, "gain ramped to zero within one frame");
+        let mut still_loud = [1.0; 960];
+        assert!(!gate.apply(&mut still_loud, Some(i16::MAX), None));
+        assert_eq!(still_loud, [0.0; 960]);
+        // PTT / Priority Hold (i16::MIN) stays open even with silence.
+        let mut silent = [0.0; 960];
+        assert!(gate.apply(&mut silent, Some(i16::MIN), None));
+        assert!(gate.apply(&mut silent, Some(i16::MIN), None));
     }
 }

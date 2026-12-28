@@ -33,12 +33,14 @@ const FORM_TEXT: char = '\u{1e}';
 
 static CURRENT: AtomicUsize = AtomicUsize::new(ENGLISH);
 
-/// At start: English until your account's locale arrives, or the
-/// `RUSTCORD_DEV_LANG` developer hook's language from the first frame (the
-/// demo, which has no account, included).
+/// At start: follow the PC's locale until your account's locale arrives, or
+/// the `RUSTCORD_DEV_LANG` developer hook's language from the first frame
+/// (the demo, which has no account, included).
 pub fn init() {
     if crate::diagnostics::dev_var_os("RUSTCORD_DEV_LANG").is_some() {
         set_locale("en-US");
+    } else if let Some(loc) = crate::browser_locale::system_locale() {
+        set_locale(&loc);
     }
 }
 

@@ -216,16 +216,10 @@ impl RustCord {
                 }
             }
             Some(Action::LogOut(id)) => {
-                if active == Some(id) {
-                    // The next saved account takes over (or the login page shows).
-                    self.manage_accounts = None;
-                    self.logout();
-                } else {
-                    self.logout_other(id);
-                    if let Some(s) = self.manage_accounts.as_mut() {
-                        s.menu = None;
-                    }
+                if let Some(s) = self.manage_accounts.as_mut() {
+                    s.menu = None;
                 }
+                self.logout_confirm = Some(if active == Some(id) { None } else { Some(id) });
             }
             Some(Action::Add) => self.open_add_account(),
             None if ctx.input(|i| i.key_pressed(egui::Key::Escape)) => match self.manage_accounts.as_mut() {

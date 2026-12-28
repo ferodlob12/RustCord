@@ -503,10 +503,7 @@ impl RustCord {
             f64::from(points) * (used / 100.0).max(1.0)
         };
         let here = rules.here;
-        // Rencord's FavoriteEmojiFirst.
-        let first = self.rencord.enabled(rencord::plugins::more_vencord::FAVORITE_EMOJI_FIRST_ID).and(self.compose.frecency.as_ref()).map(|f| &f.favorite_emoji);
-        let favourite = |key: &str| first.is_some_and(|f| f.iter().any(|k| k == key));
-        let mut hits: Vec<(bool, f64, String, Entry)> = Vec::new();
+        let mut hits: Vec<(f64, String, Entry)> = Vec::new();
         let show_mode = self.rencord.enabled(rencord::plugins::no_server_emojis::ID).map(|p| p.settings.text("shownEmojis"));
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
             if show_mode.as_deref().is_some_and(|mode| !rencord::plugins::no_server_emojis::allows_server(mode, here, *gid)) {
@@ -521,19 +518,18 @@ impl RustCord {
                 }
                 let text = format!("<{}:{name}:{id}>", if e.animated { "a" } else { "" });
                 let entry = Entry::Emoji { name: name.clone(), url: discord::model::emoji_url(id, false, 48), text, unicode: false, from: Some(g.guild.name.clone()) };
-                let key = id.to_string();
-                hits.push((favourite(&key), score(name, &key), name.clone(), entry));
+                hits.push((score(name, &id.to_string()), name.clone(), entry));
             }
         }
         for (emoji, name) in crate::emoji_data::CATEGORIES.iter().flat_map(|(_, items)| items.iter()) {
             if has(name) || crate::emoji::described_by(emoji, &q) {
                 let toned = crate::emoji::in_chosen_tone(emoji);
                 let entry = Entry::Emoji { name: name.to_string(), url: crate::emoji::twemoji_url(&toned), text: toned.to_string(), unicode: true, from: None };
-                hits.push((favourite(name), score(name, name), name.to_string(), entry));
+                hits.push((score(name, name), name.to_string(), entry));
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
-        hits.into_iter().map(|(.., e)| e).collect()
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        hits.into_iter().map(|(_, _, e)| e).collect()
     }
 
     /// The list for "@query": matching members (names starting with it
@@ -851,12 +847,33 @@ impl RustCord {
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
         // Members RustCord hasn't met yet: ask Discord for ones matching the text
         // (they arrive as a member chunk and show up on a later frame).
+        // Debounced by 180 ms so rapid typing doesn't spam member search.
+        let pending_id = egui::Id::new("mention_search_pending");
         if let Some(g) = guild.filter(|_| m.sigil == '@' && !m.query.is_empty()) {
             let key = (g, m.query.clone());
             if self.compose.mention_searched.as_ref() != Some(&key) {
-                self.backend.send(crate::backend::Command::SearchMembers { guild: g, query: m.query.clone() });
-                self.compose.mention_searched = Some(key);
+                let now = std::time::Instant::now();
+                let debounce = std::time::Duration::from_millis(180);
+                let pending = ctx.data(|d| d.get_temp::<((Id, String), std::time::Instant)>(pending_id));
+                match pending {
+                    Some((ref pkey, at)) if *pkey == key => {
+                        let elapsed = now.saturating_duration_since(at);
+                        if elapsed >= debounce {
+                            ctx.data_mut(|d| d.remove::<((Id, String), std::time::Instant)>(pending_id));
+                            self.backend.send(crate::backend::Command::SearchMembers { guild: g, query: m.query.clone() });
+                            self.compose.mention_searched = Some(key);
+                        } else {
+                            ctx.request_repaint_after(debounce - elapsed);
+                        }
+                    }
+                    _ => {
+                        ctx.data_mut(|d| d.insert_temp(pending_id, (key, now)));
+                        ctx.request_repaint_after(debounce);
+                    }
+                }
             }
+        } else {
+            ctx.data_mut(|d| d.remove::<((Id, String), std::time::Instant)>(pending_id));
         }
         // "@game": Discord's search, asked as its web app asks.
         if m.sigil == 'G' {

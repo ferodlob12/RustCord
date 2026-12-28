@@ -680,6 +680,8 @@ impl Pending {
 struct Ss {
     target: Target,
     page: Page,
+    /// True while Server Settings → Access has unsaved changes (its own save bar shows).
+    access_dirty: bool,
     /// The page the content was last drawn for: a new one starts at the
     /// top, as in Discord (also when the screen opens again).
     drawn: Option<(Page, bool)>,
@@ -726,6 +728,7 @@ impl Ss {
         Self {
             target,
             page,
+            access_dirty: false,
             drawn: None,
             close: false,
             nag_at: f64::NEG_INFINITY,
@@ -809,7 +812,7 @@ impl Ss {
 
     /// Whether you may leave this page / form; if not, the save bar nags.
     fn can_leave(&mut self, now: f64) -> bool {
-        if self.dirty() {
+        if self.dirty() || self.access_dirty {
             self.nag_at = now;
             false
         } else {
@@ -1602,6 +1605,9 @@ impl RustCord {
             Act::Close => {
                 if st.dirty() {
                     st.nag_at = now;
+                } else if st.access_dirty {
+                    st.nag_at = now;
+                    self.toast(tr("Save or reset your Access changes first."), true);
                 } else {
                     st.close = true;
                 }
@@ -1766,8 +1772,12 @@ impl RustCord {
                 self.ss_send(st, Pending::ForumTag { removed: Some(id) }, Method::DELETE, format!("/channels/{c}/tags/{id}"), None);
             }
             Act::Goto(page) => {
-                if st.page != page && self.ss_pages(st.target).contains(&page) && st.can_leave(now) {
-                    st.page = page;
+                if st.page != page && self.ss_pages(st.target).contains(&page) {
+                    if st.can_leave(now) {
+                        st.page = page;
+                    } else if st.access_dirty {
+                        self.toast(tr("Save or reset your Access changes first."), true);
+                    }
                 }
             }
             Act::Note(text) => self.toast(tr(text), false),
@@ -1936,6 +1946,10 @@ impl RustCord {
 
 impl RustCord {
     fn ss_overlay(&self, ctx: &egui::Context, t: &Theme, st: &mut Ss, acts: &mut Vec<Act>, now: f64) {
+        st.access_dirty = match st.target {
+            Target::Server(g) if st.page == Page::Access => ctx.data(|d| d.get_temp::<bool>(community_pages::access_dirty_id(g)).unwrap_or(false)),
+            _ => false,
+        };
         let screen = ctx.screen_rect();
         let rect = Rect::from_min_max(pos2(screen.left(), screen.top() + super::TITLE_BAR), screen.max);
         // Discord: sidebar `flex: 1 0 218px`, content `flex: 1 1 800px`.
@@ -3702,7 +3716,7 @@ fn role_list_row(ui: &mut Ui, t: &Theme, label: &str, color: u32, selected: bool
 }
 
 /// Underlined tabs ("Display | Permissions"); returns the one clicked.
-pub(super) fn tabs(ui: &mut Ui, t: &Theme, names: &[&str], selected: usize) -> Option<usize> {
+fn tabs(ui: &mut Ui, t: &Theme, names: &[&str], selected: usize) -> Option<usize> {
     let mut picked = None;
     let top = ui.cursor().top();
     ui.horizontal(|ui| {

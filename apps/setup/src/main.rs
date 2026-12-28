@@ -75,6 +75,7 @@ mod setup {
         /// 0 to 1000.
         progress: AtomicU32,
         cancel: AtomicBool,
+        desktop_created: AtomicBool,
         result: Mutex<Option<Result<(), Failure>>>,
     }
 
@@ -177,7 +178,9 @@ mod setup {
                 // written to (Controlled Folder Access blocks unsigned
                 // programs) mustn't undo the rest.
                 if let Some(link) = desktop_link() {
-                    let _ = create_shortcut(&link, &exe);
+                    if create_shortcut(&link, &exe).is_ok() {
+                        job.desktop_created.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             let size_kb = (payload.size() / 1024) as u32;
@@ -205,6 +208,8 @@ mod setup {
     const FINISH: i32 = 102;
     const CLOSE: i32 = 103;
     const LAUNCH: i32 = 104;
+    const BACK: i32 = 105;
+    const RETRY: i32 = 106;
     const DESKTOP: i32 = 110;
     const AUTO_UPDATE: i32 = 111;
 
@@ -222,6 +227,7 @@ mod setup {
         dir: PathBuf,
         updating: bool,
         desktop: bool,
+        desktop_created: bool,
         /// RustCord updates itself.
         auto_update: bool,
         /// Offer to start RustCord at the end.
@@ -270,7 +276,7 @@ mod setup {
 
         fn finished(&self) -> Page {
             let heading = if self.updating { tr("RustCord is up to date") } else { tr("RustCord is installed") };
-            let text = if self.desktop { tr("You'll find it in the Start menu and on your desktop.") } else { tr("You'll find it in the Start menu.") };
+            let text = if self.desktop_created { tr("You'll find it in the Start menu and on your desktop.") } else { tr("You'll find it in the Start menu.") };
             let page = Page::new(Icon::Done, heading, text).step(2);
             if self.offer_launch {
                 page.button(LAUNCH, tr("Start RustCord")).button(FINISH, tr("Close"))
@@ -278,26 +284,35 @@ mod setup {
                 page.button(FINISH, tr("Finish"))
             }
         }
+        fn start_install(&mut self, ui: &Ui) {
+            let job = Arc::new(Job::default());
+            let (payload, dir, desktop, worker) = (self.payload.clone(), self.dir.clone(), self.desktop, job.clone());
+            std::thread::spawn(move || {
+                init_com();
+                let result = match payload {
+                    Some(payload) => install(&payload, &dir, desktop, true, &worker),
+                    None => pretend(&worker, desktop),
+                };
+                *worker.result.lock().unwrap() = Some(result);
+            });
+            self.desktop_created = false;
+            self.stage = Stage::Installing(job);
+            let heading = if self.updating { tr("Updating RustCord…") } else { tr("Installing RustCord…") };
+            let text = trf("Copying files to {path}", &[("path", &short_path(&self.dir))]);
+            ui.navigate(Page::new(Icon::App, heading, text).step(1).progress().button(CANCEL, tr("Cancel")));
+        }
     }
 
     impl Handler for Wizard {
         fn clicked(&mut self, ui: &Ui, button: i32) -> bool {
             match (&self.stage, button) {
-                (Stage::Asking, INSTALL) => {
-                    let job = Arc::new(Job::default());
-                    let (payload, dir, desktop, worker) = (self.payload.clone(), self.dir.clone(), self.desktop, job.clone());
-                    std::thread::spawn(move || {
-                        init_com();
-                        let result = match payload {
-                            Some(payload) => install(&payload, &dir, desktop, true, &worker),
-                            None => pretend(&worker),
-                        };
-                        *worker.result.lock().unwrap() = Some(result);
-                    });
-                    self.stage = Stage::Installing(job);
-                    let heading = if self.updating { tr("Updating RustCord…") } else { tr("Installing RustCord…") };
-                    let text = trf("Copying files to {path}", &[("path", &short_path(&self.dir))]);
-                    ui.navigate(Page::new(Icon::App, heading, text).step(1).progress().button(CANCEL, tr("Cancel")));
+                (Stage::Asking, INSTALL) | (Stage::Failed, RETRY) => {
+                    self.start_install(ui);
+                    false
+                }
+                (Stage::Failed, BACK) => {
+                    self.stage = Stage::Asking;
+                    ui.navigate(self.asking());
                     false
                 }
                 (Stage::Asking, BROWSE) => {
@@ -343,24 +358,25 @@ mod setup {
             let not_done = if self.updating { tr("RustCord wasn't updated") } else { tr("RustCord wasn't installed") };
             match result {
                 Ok(()) => {
+                    self.desktop_created = job.desktop_created.load(Ordering::Relaxed);
                     self.stage = Stage::Done;
                     ui.navigate(self.finished());
                 }
                 Err(Failure::Cancelled) => {
                     self.stage = Stage::Failed;
                     let text = if self.updating { tr("Setup was cancelled. The installed version is unchanged.") } else { tr("Setup was cancelled. Nothing was installed.") };
-                    ui.navigate(Page::new(Icon::Info, not_done, text).button(CLOSE, tr("Close")));
+                    ui.navigate(Page::new(Icon::Info, not_done, text).button(RETRY, tr("Retry")).button(BACK, tr("Back")).button(CLOSE, tr("Close")));
                 }
                 Err(Failure::Error(e)) => {
                     self.stage = Stage::Failed;
-                    ui.navigate(Page::new(Icon::Error, not_done, e).button(CLOSE, tr("Close")));
+                    ui.navigate(Page::new(Icon::Error, not_done, e).button(RETRY, tr("Retry")).button(BACK, tr("Back")).button(CLOSE, tr("Close")));
                 }
             }
         }
     }
 
     /// The preview's install: progress over two seconds, nothing written.
-    fn pretend(job: &Job) -> Result<(), Failure> {
+    fn pretend(job: &Job, desktop: bool) -> Result<(), Failure> {
         for i in 0..=40 {
             if job.cancel.load(Ordering::Relaxed) {
                 return Err(Failure::Cancelled);
@@ -368,6 +384,7 @@ mod setup {
             job.progress.store(i * 25, Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        job.desktop_created.store(desktop, Ordering::Relaxed);
         Ok(())
     }
 
@@ -460,7 +477,7 @@ mod setup {
             set_fonts(payload.font_files());
         }
         let auto_update = opts.auto_update.unwrap_or_else(auto_update);
-        let mut wizard = Wizard { payload, dir, updating, desktop, auto_update, offer_launch: !opts.no_launch, stage: Stage::Asking };
+        let mut wizard = Wizard { payload, dir, updating, desktop, desktop_created: false, auto_update, offer_launch: !opts.no_launch, stage: Stage::Asking };
         let first = wizard.asking();
         let (button, _) = run(first, &mut wizard);
         match wizard.stage {

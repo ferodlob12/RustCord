@@ -177,7 +177,6 @@ enum Pick {
     AddNote,
     FakeMessage,
     FriendNickname,
-    Look,
     Volume(f32, bool),
     StreamVolume(f32, bool),
     LocalMute,
@@ -347,7 +346,7 @@ fn text_box(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, hint: &str,
 }
 
 /// A row of pill choices (timeout lengths, prune days); returns the one clicked.
-pub(super) fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
+fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -1119,7 +1118,6 @@ impl RustCord {
                         rows.item(ui, None, label, false, Pick::FriendNickname);
                     }
                 }
-                rows.item(ui, None, super::person_look::LABEL, false, Pick::Look);
                 if in_my_call {
                     rows.group();
                     if is_me {
@@ -1128,7 +1126,7 @@ impl RustCord {
                         rows.begin(ui);
                         let top = ui.cursor().top();
                         let mut v = volume;
-                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
+                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, 200.0);
                         let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                         rows.other_hovered |= eframe::pointer_over(ui, slider);
                         if changed || done {
@@ -1136,7 +1134,7 @@ impl RustCord {
                         }
                         if let Some(mut v) = stream_volume {
                             let top = ui.cursor().top();
-                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
+                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, 200.0);
                             let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                             rows.other_hovered |= eframe::pointer_over(ui, slider);
                             if changed || done {
@@ -1346,7 +1344,6 @@ impl RustCord {
                 None => self.toast(tr("Open a channel first."), true),
             },
             Pick::FriendNickname => self.open_friend_nickname(uid),
-            Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
             Pick::LocalMute => self.toggle_local_mute(uid),

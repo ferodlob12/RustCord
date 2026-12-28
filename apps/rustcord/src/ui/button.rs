@@ -291,6 +291,10 @@ impl<'a> Button<'a> {
             let (fill, edge, label) = self.look.colors(t, state);
             let (fill, edge, label) = if self.enabled { (fill, edge, label) } else { (fill.gamma_multiply(0.5), edge.gamma_multiply(0.5), label.gamma_multiply(0.5)) };
             paint(ui.painter(), rect, self.size, fill, edge);
+            if live && resp.has_focus() {
+                let focus_color = if self.look == Look::Primary { Color32::WHITE } else { t.accent };
+                ui.painter().rect_stroke(rect.expand(1.5), self.size.rounding() + 1.5, Stroke::new(2.0_f32, focus_color));
+            }
             if self.loading {
                 super::interactions::loading_dots(ui, rect.center(), label);
             } else {
@@ -377,8 +381,11 @@ pub fn text_button(ui: &mut Ui, label: &str, size: f32, color: Color32) -> Respo
     super::a11y(&resp, egui::WidgetType::Button, text);
     let enabled = resp.enabled();
     let color = if enabled { color } else { color.gamma_multiply(0.5) };
-    if enabled && resp.hovered() {
+    if enabled && (resp.hovered() || resp.has_focus()) {
         ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0_f32, color));
+    }
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 3.0, Stroke::new(2.0_f32, color));
     }
     ui.painter().galley(rect.min, g, color);
     if enabled {
@@ -410,6 +417,9 @@ pub fn icon_button(ui: &mut Ui, t: &Theme, glyph: &str, size: Size, name: &str) 
         if fill.a() > 0 {
             ui.painter().rect_filled(rect, size.rounding(), fill);
         }
+        if live && resp.has_focus() {
+            ui.painter().rect_stroke(rect.expand(1.5), size.rounding() + 1.5, Stroke::new(2.0_f32, t.accent));
+        }
         let color = if live && resp.hovered() { t.interactive_hover } else { t.interactive_normal };
         super::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(size.icon(), size.icon())), glyph, color);
     }
@@ -434,6 +444,9 @@ pub fn notice_button(ui: &mut Ui, label: &str, fg: Color32, hover: Color32) -> R
         p.rect_filled(rect, 3.0, hover);
     }
     p.rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(1.0_f32, fg));
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(1.5), 4.5, Stroke::new(2.0_f32, fg));
+    }
     p.galley(rect.center() - g.size() / 2.0, g, fg);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -544,10 +557,16 @@ impl<'a> Alert<'a> {
             }
         });
         if self.enter {
+            let init_id = Id::new((self.id, "focus_init"));
             if answer.confirm || answer.cancel {
+                ctx.data_mut(|d| d.remove::<bool>(init_id));
                 ctx.memory_mut(|m| m.surrender_focus(ok_id));
             } else {
-                ctx.memory_mut(|m| m.request_focus(ok_id));
+                let initialized = ctx.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false));
+                if !initialized {
+                    ctx.data_mut(|d| d.insert_temp(init_id, true));
+                    ctx.memory_mut(|m| m.request_focus(ok_id));
+                }
             }
         }
         answer

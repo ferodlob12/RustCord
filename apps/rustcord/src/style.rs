@@ -721,8 +721,29 @@ impl Theme {
             &mut self.toast.positive_border,
             &mut self.toast.critical_border,
             &mut self.toast.status_positive,
+            &mut self.controls.critical_text,
+            &mut self.controls.brand_text,
+            &mut self.notice_positive.0,
+            &mut self.notice_positive.1,
+            &mut self.syntax.code,
+            &mut self.syntax.keyword,
+            &mut self.syntax.r#type,
+            &mut self.syntax.title,
+            &mut self.syntax.attribute,
+            &mut self.syntax.decorator,
+            &mut self.syntax.number,
+            &mut self.syntax.string,
+            &mut self.syntax.builtin,
+            &mut self.syntax.comment,
+            &mut self.syntax.addition,
+            &mut self.syntax.deletion,
         ] {
             f(c);
+        }
+        if let Some(g) = &mut self.gradient {
+            for (c, _) in &mut g.stops {
+                f(c);
+            }
         }
         if let Some(c) = &mut self.card {
             f(c);
@@ -753,6 +774,10 @@ impl Theme {
         self.interactive_normal = soft;
         self.channel_default = soft;
         self.border_subtle = border;
+        self.controls.border = border;
+        self.text_link = if self.light { rgb(0x004fb8) } else { rgb(0x8ac2ff) };
+        self.controls.critical_text = if self.light { rgb(0xa31621) } else { rgb(0xffb0ac) };
+        self.controls.brand_text = if self.light { rgb(0x303eb5) } else { rgb(0xb0bdff) };
         self
     }
 
@@ -853,6 +878,19 @@ impl Theme {
             t.surface_high = laid_over(t.surface_high, c);
         }
         t.card = get("bg_card");
+        let is_light = 0.299 * t.bg_primary.r() as f32 + 0.587 * t.bg_primary.g() as f32 + 0.114 * t.bg_primary.b() as f32 > 140.0;
+        if is_light != t.light {
+            t.light = is_light;
+            t.overlays = Overlays::preset(is_light);
+            let k = tokens(if is_light { "light" } else { "dark" });
+            t.controls = Controls {
+                hover: modc(k.mod_normal),
+                active: modc(k.mod_strong),
+                border: modc(k.control_border),
+                critical_text: rgb(k.critical_text),
+                brand_text: rgb(k.brand_text),
+            };
+        }
         t
     }
 
@@ -931,10 +969,7 @@ impl Theme {
         // shows a blurred preview or nothing, never a circle.
         v.image_loading_spinners = false;
         ctx.set_visuals(v);
-        ctx.style_mut(|s| {
-            s.spacing.menu_margin = egui::Margin::symmetric(12.0, 8.0);
-            s.spacing.scroll = crate::ui::scroll::thin_bar();
-        });
+        ctx.style_mut(|s| s.spacing.menu_margin = egui::Margin::symmetric(12.0, 8.0));
         // For widgets drawn without a theme at hand (the dropdowns' rows).
         ctx.data_mut(|d| d.insert_temp(crate::ui::select::theme_id(), self.clone()));
     }
@@ -1072,7 +1107,7 @@ fn windows_fonts() -> std::path::PathBuf {
 /// RustCord's built-in font, Hanken Grotesk (OFL, sized to take gg sans'
 /// room: fonts/hanken-grotesk/build.py): regular, medium, semibold, bold,
 /// italic and bold italic, in the order of `discord_fonts::GG_SANS`.
-pub static HANKEN_GROTESK: [&[u8]; 6] = [
+const HANKEN_GROTESK: [&[u8]; 6] = [
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-Regular.ttf"),
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-Medium.ttf"),
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-SemiBold.ttf"),

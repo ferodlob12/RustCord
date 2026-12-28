@@ -68,6 +68,8 @@ pub struct ForumState {
     /// The search box, which is also a new post's title.
     query: String,
     draft: Option<PostDraft>,
+    /// Unsent post drafts preserved when switching away from a forum.
+    drafts: HashMap<Id, (String, PostDraft)>,
     /// The new post's files are opened out in a row (see `post_media`).
     media_open: bool,
     /// What the box searches for, and the posts Discord found (None until
@@ -259,7 +261,7 @@ fn leading_reaction(forum: &Channel, m: &Message) -> Option<(Option<String>, u32
 
 /// Discord's tag pill at one of its sizes: 30 px in the filter row, 32 px
 /// in the New Post form, 40 px in the Select Tags popout.
-pub(super) fn pill(ui: &mut Ui, t: &Theme, label: &str, emoji: Option<&str>, selected: bool, h: f32, sense: Sense) -> Response {
+fn pill(ui: &mut Ui, t: &Theme, label: &str, emoji: Option<&str>, selected: bool, h: f32, sense: Sense) -> Response {
     let (pad, font, gap) = match h as u32 {
         40 => (12.0, FontId::proportional(16.0), 8.0),
         32 => (12.0, medium(14.0), 6.0),
@@ -1131,10 +1133,18 @@ impl RustCord {
             stale.extend(self.forum.active_tag.take());
             stale.extend(self.forum.search_tag.take());
             stale.extend(self.forum.first_tag.take());
+            let mut drafts = std::mem::take(&mut self.forum.drafts);
+            if let (Some(prev), Some(draft)) = (self.forum.channel, self.forum.draft.take()) {
+                drafts.insert(prev, (std::mem::take(&mut self.forum.query), draft));
+            }
+            let (query, draft) = drafts.remove(&ch).map_or_else(|| (String::new(), None), |(q, d)| (q, Some(d)));
             self.forum = ForumState {
                 channel: Some(ch),
                 by_creation,
                 match_all,
+                query,
+                draft,
+                drafts,
                 generation: self.forum.generation,
                 stale,
                 setup_folded: self.forum.setup_folded,
@@ -1150,6 +1160,7 @@ impl RustCord {
             Some(Ok(v)) => {
                 self.store.upsert_channel(&v);
                 self.forum.draft = None;
+                self.forum.drafts.remove(&ch);
                 self.forum.query.clear();
                 self.drop_uploads(Id::from_value(&v["parent_id"]).unwrap_or(ch));
                 if let Some(id) = Id::from_value(&v["id"]) {

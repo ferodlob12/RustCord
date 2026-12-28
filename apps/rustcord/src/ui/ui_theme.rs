@@ -391,7 +391,10 @@ fn glass_popover(ui: &Ui, t: &Theme, cog: &egui::Response, glass: &mut GlassSett
                 note(ui, "When off, RustCord turns solid while you use another window, like Windows' own see-through windows.");
                 if glass.unavailable {
                     ui.add_space(6.0);
+                    #[cfg(windows)]
                     note(ui, "The see-through window needs Windows 11 22H2 or later, so here the panels stay opaque.");
+                    #[cfg(not(windows))]
+                    note(ui, "Window translucency is currently supported on Windows 11 22H2 or later, so panels stay opaque on this system.");
                 }
             });
     });

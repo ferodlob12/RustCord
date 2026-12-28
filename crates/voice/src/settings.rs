@@ -23,13 +23,8 @@ pub struct AudioSettings {
     pub output_device: Option<String>,
     /// Microphone gain, `0.0..=1.0` (Discord's Microphone Volume).
     pub input_volume: f32,
-    /// Manual gain in dB, counted by the meter and send gate.
-    pub microphone_boost: f32,
     /// Playback gain, `0.0..=2.0` (Discord's Speaker Volume).
     pub output_volume: f32,
-    /// Category gains, before the master speaker volume.
-    pub voices: f32,
-    pub streams: f32,
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
     /// the microphone as it is.
     pub voice_isolation: bool,
@@ -59,10 +54,7 @@ impl Default for AudioSettings {
             input_device: None,
             output_device: None,
             input_volume: 1.0,
-            microphone_boost: 0.0,
             output_volume: 1.0,
-            voices: 1.0,
-            streams: 1.0,
             voice_isolation: false,
             echo_cancellation: false,
             automatic_gain_control: false,
@@ -81,10 +73,7 @@ static LISTEN: AtomicBool = AtomicBool::new(false);
 static DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 /// Bumped when a chosen device changes, so the worker only reopens on real changes.
 static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
-static BOOST_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static INPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static VOICES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static STREAMS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
@@ -107,11 +96,7 @@ pub fn set_audio_settings(settings: &AudioSettings) {
             1.0
         }
     };
-    let db = if settings.microphone_boost.is_finite() { settings.microphone_boost.clamp(0.0, 24.0) } else { 0.0 };
-    BOOST_GAIN.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Release);
     INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
-    VOICES.store(gain(settings.voices, 1.0).to_bits(), Ordering::Release);
-    STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
@@ -145,10 +130,7 @@ pub fn audio_settings() -> AudioSettings {
         input_device,
         output_device,
         input_volume: input_gain(),
-        microphone_boost: 20.0 * f32::from_bits(BOOST_GAIN.load(Ordering::Acquire)).log10(),
         output_volume: output_gain(),
-        voices: voices(),
-        streams: streams(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
@@ -233,6 +215,12 @@ pub(crate) fn cameras_enabled() -> bool {
 
 /// Push to Talk: 0 = off (voice activity), 1 = on and the key is up, 2 = held.
 static PUSH_TO_TALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Push to Mute: held to temporarily mute outgoing microphone audio.
+static PUSH_TO_MUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Priority Speaker while a Push to Talk (Priority) keybind is held.
+static PRIORITY_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Priority Speaker toggled on for Voice Activity Priority.
+static PRIORITY_VAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Input mode: `None` sends while you speak (voice activity); `Some(held)` is Push to
 /// Talk, sending everything while the key is held and nothing otherwise. The mic test
@@ -246,9 +234,39 @@ pub fn set_push_to_talk(mode: Option<bool>) {
     PUSH_TO_TALK.store(value, Ordering::Release);
 }
 
+/// Push to Mute: `true` suppresses outgoing microphone audio while held.
+pub fn set_push_to_mute(on: bool) {
+    PUSH_TO_MUTE.store(on, Ordering::Release);
+}
+
+/// Priority Speaker hold (Push to Talk Priority keybind).
+pub fn set_priority_hold(on: bool) {
+    PRIORITY_HOLD.store(on, Ordering::Release);
+}
+
+/// Priority Speaker toggle for Voice Activity Priority.
+pub fn set_vad_priority(on: bool) {
+    PRIORITY_VAD.store(on, Ordering::Release);
+}
+
+pub(crate) fn push_to_mute_on() -> bool {
+    PUSH_TO_MUTE.load(Ordering::Acquire)
+}
+
+pub(crate) fn priority_speaker() -> bool {
+    PRIORITY_HOLD.load(Ordering::Acquire) || PRIORITY_VAD.load(Ordering::Acquire)
+}
+
 /// The call's send threshold: the input sensitivity, or with Push to Talk a level
-/// nothing reaches (key up) or everything does (key held).
+/// nothing reaches (key up) or everything does (key held). Push to Mute overrides both;
+/// Priority Hold forces the gate open over released PTT or VAD threshold.
 pub(crate) fn call_threshold_db() -> i16 {
+    if push_to_mute_on() {
+        return i16::MAX;
+    }
+    if PRIORITY_HOLD.load(Ordering::Acquire) {
+        return i16::MIN;
+    }
     match PUSH_TO_TALK.load(Ordering::Acquire) {
         1 => i16::MAX,
         2 => i16::MIN,
@@ -272,12 +290,6 @@ pub(crate) fn listen_to_mic() -> bool {
 
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
-}
-pub(crate) fn voices() -> f32 {
-    f32::from_bits(VOICES.load(Ordering::Acquire))
-}
-pub(crate) fn streams() -> f32 {
-    f32::from_bits(STREAMS.load(Ordering::Acquire))
 }
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
@@ -387,12 +399,6 @@ impl Processing {
             self.transient = 0;
         }
         scale(frame, input_gain());
-        let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
-        if boost > 1.0 {
-            for sample in frame {
-                *sample = crate::limiter::soft(*sample * boost);
-            }
-        }
         raised
     }
 
@@ -587,24 +593,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_boost_counts_for_the_gate_and_limits_peaks() {
-        let _serial = test_serial();
-        let mut processing = Processing::default();
-        let mut frame = [0.01; 960];
-        let before = crate::activity::level_db(&frame);
-        set_audio_settings(&AudioSettings {
-            microphone_boost: 12.0, automatic_gain_control: false, echo_cancellation: false,
-            voice_isolation: false, ..Default::default()
-        });
-        assert_eq!(processing.apply(&mut frame), 0.0);
-        assert!((crate::activity::level_db(&frame) - before - 12.0).abs() < 0.01);
-        frame.fill(-0.9);
-        processing.apply(&mut frame);
-        assert!(frame.iter().all(|s| *s > -1.0 && *s < -0.9));
-        set_audio_settings(&AudioSettings::default());
-    }
-
-    #[test]
     fn preferences_round_trip_and_clamp() {
         let _serial = test_serial();
         let before = device_revision();
@@ -612,10 +600,7 @@ mod tests {
             input_device: Some("wasapi:mic".into()),
             output_device: None,
             input_volume: 3.0,
-            microphone_boost: 32.0,
             output_volume: f32::NAN,
-            voices: 0.75,
-            streams: -1.0,
             voice_isolation: true,
             echo_cancellation: true,
             automatic_gain_control: true,
@@ -625,8 +610,6 @@ mod tests {
             stream_attenuation: 7.0,
         });
         let now = audio_settings();
-        assert!((now.microphone_boost - 24.0).abs() < 0.001);
-        assert_eq!((now.voices, now.streams), (0.75, 0.0));
         assert!(now.listen_to_mic && now.echo_cancellation);
         assert_eq!(now.input_sensitivity_db, -80.0);
         assert_eq!(now.input_device.as_deref(), Some("wasapi:mic"));
@@ -919,5 +902,39 @@ mod tests {
         let per_frame = start.elapsed() / frames.len() as u32;
         ECHO_CANCELLATION.store(false, Ordering::Release);
         println!("Echo cancellation: {per_frame:?} per 20 ms frame = {:.2}% of one core", per_frame.as_secs_f64() / 0.02 * 100.0);
+    }
+
+    #[test]
+    fn push_to_mute_and_priority_precedence() {
+        let _serial = test_serial();
+        set_push_to_mute(false);
+        set_priority_hold(false);
+        set_vad_priority(false);
+        set_push_to_talk(Some(false));
+        assert_eq!(call_threshold_db(), i16::MAX);
+        assert!(!priority_speaker());
+
+        // Priority Hold opens the gate and sets priority speaker.
+        set_priority_hold(true);
+        assert_eq!(call_threshold_db(), i16::MIN);
+        assert!(priority_speaker());
+
+        // Push to Mute overrides Priority Hold and held Push to Talk.
+        set_push_to_talk(Some(true));
+        set_push_to_mute(true);
+        assert_eq!(call_threshold_db(), i16::MAX);
+
+        // Releasing Push to Mute restores Priority Hold / held PTT.
+        set_push_to_mute(false);
+        assert_eq!(call_threshold_db(), i16::MIN);
+
+        set_priority_hold(false);
+        assert!(!priority_speaker());
+        set_vad_priority(true);
+        assert!(priority_speaker());
+
+        // Restore defaults.
+        set_vad_priority(false);
+        set_push_to_talk(None);
     }
 }

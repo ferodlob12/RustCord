@@ -42,6 +42,22 @@
     const note = area && area.querySelector(".dl-started");
     if (!note) return;
     if (link.dataset.asset) link.after(note);
+    if (!link.dataset.asset && link.dataset.page) {
+      let extra = note.querySelector(".dl-platform-hint");
+      if (!extra && (os === "windows" || os === "macos")) {
+        extra = document.createElement("span");
+        extra.className = "dl-platform-hint";
+        extra.append(" ");
+        const guide = document.createElement("a");
+        guide.href = `${link.dataset.page}#${os}`;
+        guide.textContent =
+          os === "windows"
+            ? "SmartScreen may warn (not code-signed): More info → Run anyway."
+            : "macOS build is experimental and unnotarized: Privacy & Security → Open Anyway.";
+        extra.append(guide);
+        note.append(extra);
+      }
+    }
     note.hidden = false;
   });
   // "Also for …" lists the two other systems.
@@ -447,14 +463,12 @@
       navigator.clipboard.writeText(code.textContent.trim()).then(() => {
         button.classList.add("done");
         button.setAttribute("aria-label", page.dataset.textCopied);
-        const icon = button.querySelector("use");
-        const show = (name) => icon.setAttribute("href", icon.getAttribute("href").replace(/#.*/, `#${name}`));
-        show("check");
+        button.querySelector("use").setAttribute("href", "/icons.svg#check");
         clearTimeout(button.reset);
         button.reset = setTimeout(() => {
           button.classList.remove("done");
           button.setAttribute("aria-label", page.dataset.textCopy);
-          show("copy");
+          button.querySelector("use").setAttribute("href", "/icons.svg#copy");
         }, 1600);
       });
     });

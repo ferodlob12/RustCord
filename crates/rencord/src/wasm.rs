@@ -98,18 +98,12 @@ pub struct Entry {
     pub hash: Option<String>,
     pub pending: bool,
     pub failed: bool,
-    pub used: crate::Used,
     guest: Option<Box<Guest>>,
 }
 
 impl Entry {
     pub fn enabled(&self) -> bool {
         self.guest.is_some()
-    }
-
-    /// The memory the plugin has in its sandbox, in bytes, while it runs.
-    pub fn memory(&self) -> Option<usize> {
-        self.guest.as_ref().map(|g| g.memory.data_size(&g.store))
     }
 }
 
@@ -144,7 +138,6 @@ impl External {
                     hash: None,
                     pending: false,
                     failed: false,
-                    used: crate::Used::default(),
                     guest: None,
                 });
             }
@@ -215,10 +208,7 @@ impl External {
             let Some(hook) = (if edit { g.edit } else { g.send }) else {
                 continue;
             };
-            let began = std::time::Instant::now();
-            let result = catch_unwind(AssertUnwindSafe(|| g.call(hook, text)));
-            e.used.since(began);
-            match result {
+            match catch_unwind(AssertUnwindSafe(|| g.call(hook, text))) {
                 Ok(Some(())) => continue,
                 Ok(None) => g.failures += 1,
                 Err(_) => g.failures = 3,

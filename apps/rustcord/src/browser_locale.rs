@@ -17,6 +17,11 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// The PC's top preferred display language (e.g. "es-ES", "pt-BR"), if any.
+pub fn system_locale() -> Option<String> {
+    pc_languages().into_iter().next()
+}
+
 /// At startup, before the first request.
 pub fn load() {
     match iana_time_zone::get_timezone() {

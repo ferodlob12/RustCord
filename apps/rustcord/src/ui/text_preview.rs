@@ -6,7 +6,7 @@
 //! drawn); a few recent files stay in memory.
 
 use super::chat::UiAction;
-use super::guild_menu::{draw_menu, Row};
+use super::guild_menu::Row;
 use crate::app::RustCord;
 use crate::i18n::{tr, trf};
 use crate::style::{icon, icon_font, Theme};
@@ -61,11 +61,11 @@ fn extension(filename: &str) -> &str {
 }
 
 pub fn previewable(a: &Attachment) -> bool {
-    !a.url.is_empty() && EXTENSIONS.binary_search(&extension(&a.filename)).is_ok()
+    !a.url.is_empty() && EXTENSIONS.binary_search(&extension(&a.filename).to_ascii_lowercase().as_str()).is_ok()
 }
 
 fn is_markdown(lang: &str) -> bool {
-    matches!(lang, "markdown" | "md" | "mkd" | "mkdown")
+    matches!(lang.to_ascii_lowercase().as_str(), "markdown" | "md" | "mkd" | "mkdown")
 }
 
 enum File {
@@ -77,7 +77,6 @@ enum File {
 /// The files fetched for previews, and their laid-out text.
 #[derive(Default)]
 pub struct TextPreviews {
-    pub(super) code: Option<super::code_view::Code>,
     files: HashMap<String, File>,
     tick: u64,
     /// Laid-out text by (url, what's shown, language, wrap width, colour):
@@ -453,11 +452,15 @@ impl RustCord {
         let (text, left) = (text.clone(), *left);
         let t = self.theme.clone();
         crate::style::backdrop(ctx, "text_preview_dim", Order::Foreground, 150);
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let id_base = egui::Id::new(("text_preview_full_ui", a.id));
+        let popups_open_before = ctx.data(|d| {
+            d.get_temp::<String>(id_base.with("lang_open")).is_some() || d.get_temp::<bool>(id_base.with("menu_open")).is_some()
+        });
+        let mut close = !popups_open_before && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let screen = ctx.screen_rect();
         let size = vec2((screen.width() - 80.0).min(1200.0), (screen.height() - 80.0).min(900.0));
         let mut actions = Vec::new();
-        let area = egui::Area::new(egui::Id::new("text_preview_full")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::new("text_preview_full")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             egui::Frame::none().fill(t.surface_high).rounding(12.0).stroke(Stroke::new(1.0_f32, super::modal_border(&t))).inner_margin(16.0).show(ui, |ui| {
                 ui.set_width(size.x - 32.0);
                 let body_h = size.y - 32.0 - 48.0;
@@ -488,13 +491,22 @@ impl RustCord {
                 ui.add_space(16.0);
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 let size = size_label(a.size);
-                ui.painter().text(row.left_top(), Align2::LEFT_TOP, &a.filename, FontId::proportional(14.0), t.text_normal);
-                ui.painter().text(row.left_top() + vec2(0.0, 18.0), Align2::LEFT_TOP, &size, FontId::proportional(12.0), t.text_muted);
-                let id = egui::Id::new(("text_preview_full_ui", a.id));
-                let more_c = pos2(row.right() - 12.0, row.center().y);
+                let id = id_base;
+                let close_c = pos2(row.right() - 12.0, row.center().y);
+                let close_btn = footer_icon(ui, &t, id.with("close"), close_c, "close", tr("Close (Esc)"));
+                if close_btn.clicked() {
+                    close = true;
+                }
+                let more_c = pos2(close_c.x - 32.0, row.center().y);
                 let more = footer_icon(ui, &t, id.with("more"), more_c, "more", tr("More"));
                 let lang_c = pos2(more_c.x - 32.0, row.center().y);
                 let lang = footer_icon(ui, &t, id.with("lang"), lang_c, "code", tr("Change language"));
+                let name_max_w = (lang_c.x - 20.0 - row.left()).max(60.0);
+                let mut name_job = egui::text::LayoutJob::simple_singleline(a.filename.clone(), FontId::proportional(14.0), t.text_normal);
+                name_job.wrap = egui::text::TextWrapping { max_width: name_max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let name_galley = ui.fonts(|f| f.layout_job(name_job));
+                ui.painter().galley(row.left_top(), name_galley, t.text_normal);
+                ui.painter().text(row.left_top() + vec2(0.0, 18.0), Align2::LEFT_TOP, &size, FontId::proportional(12.0), t.text_muted);
                 if lang.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(id.with("lang_open"), String::new()));
                 }
@@ -512,9 +524,8 @@ impl RustCord {
                 }
             });
         });
-        let popups_open = ctx.data(|d| {
-            let id = egui::Id::new(("text_preview_full_ui", a.id));
-            d.get_temp::<String>(id.with("lang_open")).is_some() || d.get_temp::<bool>(id.with("menu_open")).is_some()
+        let popups_open = popups_open_before || ctx.data(|d| {
+            d.get_temp::<String>(id_base.with("lang_open")).is_some() || d.get_temp::<bool>(id_base.with("menu_open")).is_some()
         });
         if !popups_open && ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area.response.rect.contains(p)) {
             close = true;
@@ -538,7 +549,7 @@ fn full_text_id(attachment: discord::model::Id) -> egui::Id {
 /// A file's laid-out text, selected and copied as in a browser: by dragging,
 /// a double or triple click, Ctrl+A and Ctrl+C. What follows `file` in the
 /// layout ("... (3 KB left)") isn't part of a copy.
-pub(super) fn selectable_text(ui: &mut Ui, id: egui::Id, galley: Arc<Galley>, file: &str, t: &Theme) {
+fn selectable_text(ui: &mut Ui, id: egui::Id, galley: Arc<Galley>, file: &str, t: &Theme) {
     let (_, rect) = ui.allocate_space(galley.size());
     let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
     let mut selection: TextCursorState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -605,7 +616,7 @@ fn options_menu(ctx: &egui::Context, t: &Theme, open: egui::Id, at: Pos2, view: 
     let (mut picked, mut rects) = (None, Vec::new());
     // Above the icon, its left edge there (Discord's "top", "left").
     let height = rows.len() as f32 * super::dense(32.0) + 16.0;
-    draw_menu(ctx, t, open.with("menu"), pos2(at.x - 8.0, at.y - 16.0 - height), &rows, 0, &mut picked, &mut rects);
+    super::guild_menu::draw_menu_at(ctx, t, open.with("menu"), pos2(at.x - 8.0, at.y - 16.0 - height), &rows, 0, &mut picked, &mut rects, Order::Tooltip);
     let away = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r| r.contains(p))));
     if picked.is_some() || away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         ctx.data_mut(|d| d.remove::<bool>(open));
@@ -617,7 +628,7 @@ fn options_menu(ctx: &egui::Context, t: &Theme, open: egui::Id, at: Pos2, view: 
 fn language_picker(ctx: &egui::Context, t: &Theme, open: egui::Id, at: Pos2, current: &str) -> Option<String> {
     let mut query: String = ctx.data(|d| d.get_temp(open))?;
     let mut picked = None;
-    let area = egui::Area::new(open.with("area")).order(Order::Foreground).pivot(Align2::RIGHT_BOTTOM).fixed_pos(at - vec2(14.0, 4.0)).constrain_to(ctx.screen_rect().shrink(8.0)).show(ctx, |ui| {
+    let area = egui::Area::new(open.with("area")).order(Order::Tooltip).pivot(Align2::RIGHT_BOTTOM).fixed_pos(at - vec2(14.0, 4.0)).constrain_to(ctx.screen_rect().shrink(8.0)).show(ctx, |ui| {
         super::ctx_menu_frame(t).show(ui, |ui| {
             ui.set_width(160.0);
             let edit = ui.add(TextEdit::singleline(&mut query).hint_text(tr("Search languages")).desired_width(160.0));
@@ -665,8 +676,9 @@ mod tests {
         let file = |name: &str| Attachment { filename: name.into(), url: "https://cdn.discordapp.com/x".into(), ..Default::default() };
         assert!(previewable(&file("main.rs")));
         assert!(previewable(&file("notes.txt")));
-        assert!(previewable(&file("Makefile")) == EXTENSIONS.contains(&"Makefile"));
-        assert!(!previewable(&file("NOTES.TXT")));
+        assert!(previewable(&file("Makefile")) == EXTENSIONS.contains(&"makefile"));
+        assert!(previewable(&file("NOTES.TXT")));
+        assert!(previewable(&file("README.MD")));
         assert!(!previewable(&file("photo.png")));
     }
 

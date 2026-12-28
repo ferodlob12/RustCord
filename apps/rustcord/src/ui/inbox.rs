@@ -1405,6 +1405,13 @@ impl RustCord {
                 let mut list: Vec<&Scheduled> = list.iter().collect();
                 // The latest first, as Discord's.
                 list.sort_by_key(|s| std::cmp::Reverse(s.send_at));
+                let confirm_id = egui::Id::new("sched_confirm_action");
+                let pending_confirm: Option<(Id, u8)> = ui.ctx().data(|d| d.get_temp(confirm_id)).unwrap_or(None);
+                let focus_key = egui::Id::new("sched_edit_focus_for");
+                let prev_edit: Option<Id> = ui.ctx().data(|d| d.get_temp(focus_key)).unwrap_or(None);
+                if prev_edit != ib.editing {
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_key, ib.editing));
+                }
                 for s in list {
                     let busy = self.api_busy(&format!("{SCHEDULED_SEND}{}", s.id)) || self.api_busy(&format!("{SCHEDULED_DELETE}{}", s.id)) || self.api_busy(&format!("{SCHEDULED_EDIT}{}", s.id));
                     Self::inbox_card_frame(ui, t, |ui| {
@@ -1424,17 +1431,39 @@ impl RustCord {
                         if !in_channel {
                             ui.label(RichText::new(crate::i18n::tr("Scheduled message's channel not found.")).size(14.0).color(t.danger));
                         }
-                        let buttons: [(&str, &str); 4] = [(GLYPH_SEND, "Send now"), (icon::EDIT, "Edit message"), (GLYPH_CLOCK, "Edit schedule time"), (icon::CLOSE, "Cancel scheduled message")];
+                        let send_tip = if pending_confirm == Some((s.id, 0)) { "Click again to confirm" } else { "Send now" };
+                        let cancel_tip = if pending_confirm == Some((s.id, 3)) { "Click again to confirm" } else { "Cancel scheduled message" };
+                        let buttons: [(&str, &str); 4] = [(GLYPH_SEND, send_tip), (icon::EDIT, "Edit message"), (GLYPH_CLOCK, "Edit schedule time"), (icon::CLOSE, cancel_tip)];
                         let (head, button) = self.inbox_card_header(ui, t, s.channel, None, 0, &buttons, Some(status));
                         if head && in_channel {
                             todo.push(Do::OpenChannel(s.channel));
                         }
                         if !busy {
                             match button {
-                                Some((0, _)) => todo.push(Do::SendNow(s.id)),
-                                Some((1, _)) => todo.push(Do::EditScheduled(s.id)),
-                                Some((2, _)) => todo.push(Do::Reschedule(s.id)),
-                                Some((3, _)) => todo.push(Do::CancelScheduled(s.id)),
+                                Some((0, _)) => {
+                                    if pending_confirm == Some((s.id, 0)) {
+                                        ui.ctx().data_mut(|d| d.remove::<Option<(Id, u8)>>(confirm_id));
+                                        todo.push(Do::SendNow(s.id));
+                                    } else {
+                                        ui.ctx().data_mut(|d| d.insert_temp(confirm_id, Some((s.id, 0u8))));
+                                    }
+                                }
+                                Some((1, _)) => {
+                                    ui.ctx().data_mut(|d| d.remove::<Option<(Id, u8)>>(confirm_id));
+                                    todo.push(Do::EditScheduled(s.id));
+                                }
+                                Some((2, _)) => {
+                                    ui.ctx().data_mut(|d| d.remove::<Option<(Id, u8)>>(confirm_id));
+                                    todo.push(Do::Reschedule(s.id));
+                                }
+                                Some((3, _)) => {
+                                    if pending_confirm == Some((s.id, 3)) {
+                                        ui.ctx().data_mut(|d| d.remove::<Option<(Id, u8)>>(confirm_id));
+                                        todo.push(Do::CancelScheduled(s.id));
+                                    } else {
+                                        ui.ctx().data_mut(|d| d.insert_temp(confirm_id, Some((s.id, 3u8))));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1443,7 +1472,9 @@ impl RustCord {
                                 let mut text: String = ui.ctx().data(|d| d.get_temp(edit_text_id(id))).unwrap_or_default();
                                 Frame::none().inner_margin(Margin { left: 72.0, right: 16.0, top: 4.0, bottom: 0.0 }).show(ui, |ui| {
                                     let edit = ui.add(TextEdit::multiline(&mut text).id(egui::Id::new(("sched_edit", s.id.0))).desired_rows(1).desired_width(f32::INFINITY).font(egui::FontId::proportional(16.0)));
-                                    edit.request_focus();
+                                    if prev_edit != Some(id) {
+                                        edit.request_focus();
+                                    }
                                     let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter) && !i.modifiers.shift, i.key_pressed(Key::Escape)));
                                     ui.label(RichText::new(crate::i18n::tr("escape to cancel • enter to save")).size(12.0).color(t.text_muted));
                                     if esc {
@@ -1497,6 +1528,22 @@ impl RustCord {
                 if !m.attachments.is_empty() {
                     let label = if m.is_voice_message() { crate::i18n::tr("Voice Message").to_string() } else { crate::i18n::trf("{n} attachment(s)", &[("n", &m.attachments.len())]) };
                     ui.label(RichText::new(label).size(14.0).color(t.text_muted));
+                }
+                if !m.sticker_items.is_empty() {
+                    for s in &m.sticker_items {
+                        ui.label(RichText::new(crate::i18n::trf("Sticker: {name}", &[("name", &s.name)])).size(14.0).color(t.text_muted));
+                    }
+                }
+                if !m.embeds.is_empty() && m.content.is_empty() {
+                    let summary = m.embeds.first().and_then(|e| {
+                        let text = e.title.as_deref().filter(|s| !s.is_empty()).or_else(|| e.description.as_deref().filter(|s| !s.is_empty()))?;
+                        let mut out: String = text.chars().take(140).collect();
+                        if text.chars().count() > 140 {
+                            out.push('\u{2026}');
+                        }
+                        Some(out)
+                    }).unwrap_or_else(|| crate::i18n::trf("{n} embed(s)", &[("n", &m.embeds.len())]));
+                    ui.add(egui::Label::new(RichText::new(summary).size(14.0).color(t.text_muted)).wrap());
                 }
             });
         });

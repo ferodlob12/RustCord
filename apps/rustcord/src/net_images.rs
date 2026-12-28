@@ -13,6 +13,7 @@ use eframe::egui::{
     },
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -121,7 +122,8 @@ enum Decoded {
     Pending(Instant),
     /// The pixels, and when they were last asked for.
     Ready(Arc<egui::ColorImage>, Instant),
-    Failed(String),
+    /// Decode error and when it happened (retried after [`RETRY_AFTER`]).
+    Failed(String, Instant),
 }
 
 /// A decoded picture is handed to the GPU the first time it is drawn and
@@ -256,7 +258,7 @@ impl FastImages {
                 });
                 let decoded = match decoded {
                     Ok(image) => Decoded::Ready(Arc::new(image), Instant::now()),
-                    Err(e) => Decoded::Failed(e),
+                    Err(e) => Decoded::Failed(e, Instant::now()),
                 };
                 if let Ok(mut c) = cache.lock() {
                     if matches!(c.get(&uri), Some(Decoded::Pending(_))) {
@@ -279,7 +281,7 @@ impl ImageLoader for FastImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, hint: SizeHint) -> ImageLoadResult {
-        let web = uri.starts_with("https://") || uri.starts_with(crate::ui::person_look::SCHEME);
+        let web = uri.starts_with("https://");
         // The player's frames aren't this loader's. (A GIF is: its first frame.)
         let video_frame = crate::video::split_frame_uri(uri).is_some();
         if !web || video_frame {
@@ -294,7 +296,8 @@ impl ImageLoader for FastImages {
                 *asked = Instant::now();
                 return Ok(ImagePoll::Pending { size: None });
             }
-            Some(Decoded::Failed(e)) => return Err(LoadError::Loading(e.clone())),
+            Some(Decoded::Failed(e, at)) if at.elapsed() < RETRY_AFTER => return Err(LoadError::Loading(e.clone())),
+            Some(Decoded::Failed(..)) => {}
             None => {}
         }
         match ctx.try_load_bytes(uri)? {
@@ -587,6 +590,8 @@ pub struct NetImages {
     /// On-disk copies of downloaded images (avatars, icons, emoji…), so the
     /// next launch shows them without downloading.
     disk: Option<Arc<std::path::Path>>,
+    disk_written: Arc<AtomicU64>,
+    disk_pruning: Arc<AtomicBool>,
     last_sweep: Mutex<Instant>,
 }
 
@@ -677,16 +682,6 @@ fn read_file(path: &std::path::Path) -> Option<Arc<[u8]>> {
     Some(buf)
 }
 
-/// Earlier avatars are cache-only. Never fall back to a download on a miss.
-pub(crate) fn cached_avatar(url: &str) -> Option<Arc<[u8]>> {
-    if let Some(Entry::Ready(bytes, _, _)) = FILES.get()?.lock().ok()?.get(url) {
-        return Some(bytes.clone());
-    }
-    let file = FETCHER.get()?.disk.as_ref()?.join(disk_name(url));
-    if file.metadata().ok()?.len() > 512 * 1024 { return None; }
-    read_file(&file)
-}
-
 /// The disk cache's folder (under RustCord's cache folder).
 const DISK_DIR: &str = "img-v2";
 
@@ -719,9 +714,6 @@ const CALL_OFF_CHECK: Duration = Duration::from_millis(25);
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn fetch_uncached(url: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Option<Arc<[u8]>> {
     let url = without_fragment(url);
-    if let Some(own) = crate::ui::person_look::file_of(url) {
-        return read_file(&own);
-    }
     // (Never plain http, as for every picture.)
     if !url.starts_with("https://") {
         return None;
@@ -937,6 +929,8 @@ impl NetImages {
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             cache,
             disk,
+            disk_written: Arc::new(AtomicU64::new(0)),
+            disk_pruning: Arc::new(AtomicBool::new(false)),
             last_sweep: Mutex::new(Instant::now()),
         }));
     }
@@ -948,10 +942,8 @@ impl BytesLoader for NetImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        // A picture of your own for somebody is a file of RustCord's.
-        let own = crate::ui::person_look::file_of(uri);
         // (Never plain http: anyone on the network could read or swap the picture.)
-        if own.is_none() && !uri.starts_with("https://") {
+        if !uri.starts_with("https://") {
             return Err(LoadError::NotSupported);
         }
         let uri = without_fragment(uri);
@@ -972,10 +964,11 @@ impl BytesLoader for NetImages {
         let (client, permits, cache, ctx, url) =
             (self.client.clone(), self.permits.clone(), self.cache.clone(), ctx.clone(), uri.to_string());
         let disk = self.disk.clone();
+        let disk_written = self.disk_written.clone();
+        let disk_pruning = self.disk_pruning.clone();
         self.runtime.spawn(async move {
             // On disk from an earlier run? Then no download at all.
-            let is_own = own.is_some();
-            let file = own.or_else(|| disk.as_ref().filter(|_| keep_on_disk(&url)).map(|d| d.join(disk_name(&url))));
+            let file = disk.as_ref().filter(|_| keep_on_disk(&url)).map(|d| d.join(disk_name(&url)));
             if let Some(f) = file.clone() {
                 let read = tokio::task::spawn_blocking(move || read_file(&f)).await.ok().flatten();
                 if let Some(bytes) = read.filter(|b| !b.is_empty()) {
@@ -987,13 +980,6 @@ impl BytesLoader for NetImages {
                     ctx.request_repaint();
                     return;
                 }
-            }
-            if is_own {
-                if let Ok(mut c) = cache.lock() {
-                    c.insert(url, Entry::Failed("the file is gone".into(), Instant::now()));
-                }
-                ctx.request_repaint();
-                return;
             }
             let _permit = permits.acquire_owned().await;
             // Forgotten while it waited its turn (its popout closed, the
@@ -1031,11 +1017,27 @@ impl BytesLoader for NetImages {
                     }
                     if let (Some(f), true) = (file, bytes.len() <= DISK_MAX_FILE) {
                         let b = bytes.clone();
+                        let written = disk_written.clone();
+                        let pruning = disk_pruning.clone();
+                        let dir = disk.clone();
                         tokio::task::spawn_blocking(move || {
                             // Write then rename, so a half-written file is never read.
                             let tmp = f.with_extension("part");
                             if std::fs::write(&tmp, &b).is_ok() {
-                                let _ = std::fs::rename(&tmp, &f);
+                                if std::fs::rename(&tmp, &f).is_ok() {
+                                    let total = written.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
+                                    if total >= (64 << 20) && pruning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                                        written.store(0, Ordering::Relaxed);
+                                        if let Some(d) = dir {
+                                            prune_disk(&d);
+                                        }
+                                        pruning.store(false, Ordering::Release);
+                                    }
+                                } else {
+                                    let _ = std::fs::remove_file(&tmp);
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&tmp);
                             }
                         });
                     }

@@ -40,7 +40,7 @@ fn open(path: &Path) -> Result<StorageFile> {
 }
 
 /// The video at `path` as an MP4 under `cap` bytes, or None.
-pub(super) fn transcode(path: &Path, cap: u64, progress: Arc<AtomicU8>, options: Options) -> Option<Output> {
+pub(super) fn transcode(path: &Path, cap: u64, progress: Arc<AtomicU8>) -> Option<Output> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok()? }
     let _apartment = Apartment;
     let source = open(path).ok()?;
@@ -73,10 +73,7 @@ pub(super) fn transcode(path: &Path, cap: u64, progress: Arc<AtomicU8>, options:
     let audio = input.Audio().is_ok();
     // Bits per second for the whole file, with 7 % left for the MP4's own
     // bookkeeping.
-    let share = match options.quality { Quality::Best => 0.98, Quality::Balanced => 0.93, Quality::Small => 0.55 };
-    let available = cap as f64 * 8.0 / seconds;
-    let minimum = LOWEST_VIDEO_BITRATE + if audio { AUDIO_BITRATE } else { 0 };
-    let mut budget = ((available * share) as u32).max(minimum.min((available * 0.98) as u32));
+    let mut budget = (cap as f64 * 8.0 * 0.93 / seconds) as u32;
     // On the graphics card first; some of those overshoot the bitrate asked
     // for, so the second try (in software) asks for less.
     for hardware in [true, false] {
@@ -94,7 +91,6 @@ pub(super) fn transcode(path: &Path, cap: u64, progress: Arc<AtomicU8>, options:
             &dest,
             (w, h),
             fps,
-            options,
             rate,
             audio,
             hardware,
@@ -136,7 +132,6 @@ fn encode(
     dest: &StorageFile,
     (w, h): (u32, u32),
     fps: Option<(u32, u32)>,
-    options: Options,
     rate: u32,
     audio: bool,
     hardware: bool,
@@ -152,14 +147,14 @@ fn encode(
         1_500_000..=3_999_999 => 1280,
         _ => 1920,
     };
-    let scale = (edge as f64 / w.max(h) as f64).min(options.height as f64 / h as f64).min(1.0);
+    let scale = (edge as f64 / w.max(h) as f64).min(1.0);
     // (H.264 wants even sizes.)
     let side = |n: u32| ((n as f64 * scale) as u32 & !1).max(2);
     video.SetWidth(side(w))?;
     video.SetHeight(side(h))?;
-    let ceiling = match options.quality { Quality::Best => 20_000_000, Quality::Balanced => 12_000_000, Quality::Small => 2_000_000 };
-    video.SetBitrate(rate.min(ceiling))?;
-    let most = if rate < 500_000 { options.fps.min(20) } else { options.fps };
+    video.SetBitrate(rate.min(12_000_000))?;
+    // The source's frame rate, at most 30 (20 for the lowest bitrates).
+    let most = if rate < 500_000 { 20 } else { 30 };
     let (n, d) = fps
         .filter(|&(n, d)| u64::from(n) <= u64::from(most) * u64::from(d))
         .unwrap_or((most, 1));
@@ -278,7 +273,7 @@ mod tests {
     #[ignore = "needs a video file and Windows' codecs"]
     fn local_clip() {
         let clip = std::env::var_os("RUSTCORD_TEST_CLIP").unwrap();
-        let out = transcode(Path::new(&clip), MB, Arc::new(AtomicU8::new(0)), Options::from_settings(&Default::default())).unwrap();
+        let out = transcode(Path::new(&clip), MB, Arc::new(AtomicU8::new(0))).unwrap();
         assert!(out.size < MB);
         let UploadData::Temporary(file) = out.data else {
             panic!("a video goes to a file")
