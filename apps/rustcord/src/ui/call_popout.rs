@@ -168,6 +168,9 @@ impl RustCord {
             }).unwrap_or_default();
             let mut builder = egui::ViewportBuilder::default().with_title(format!("{name} - RustCord")).with_decorations(true)
                 .with_min_inner_size([640.0, 360.0]).with_inner_size([960.0, 600.0]);
+            if self.prefs.call_always_on_top {
+                builder = builder.with_always_on_top();
+            }
             // (On Windows its class has the icon; macOS's windows have none.)
             #[cfg(target_os = "linux")]
             {
@@ -190,6 +193,27 @@ impl RustCord {
                 self.compose.composer_rect = None;
                 if !self.camera.fullscreen && !self.watching.iter().any(|w| w.fullscreen) {
                     egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.call_view_ui(ui, channel));
+                    // Always-on-top pin toggle button in the top-right corner of the popout.
+                    let pinned = self.prefs.call_always_on_top;
+                    let pin_rect = Rect::from_min_size(egui::pos2(ctx.screen_rect().right() - 122.0, ctx.screen_rect().top() + 8.0), vec2(32.0, 32.0));
+                    egui::Area::new(egui::Id::new("call_popout_pin_area")).order(egui::Order::Foreground).fixed_pos(pin_rect.min).show(ctx, |ui| {
+                        let (r, resp) = ui.allocate_exact_size(pin_rect.size(), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let tip = crate::i18n::tr(if pinned { "Unpin Window" } else { "Pin Window on Top" });
+                        super::a11y(&resp, egui::WidgetType::Button, tip);
+                        let fill = if pinned { self.theme.accent } else if resp.hovered() { crate::style::overlay(0.22) } else { Color32::from_black_alpha(120) };
+                        ui.painter().rect_filled(r, 8.0, fill);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::PIN, icon_font(15.0), Color32::WHITE);
+                        if resp.on_hover_text(tip).clicked() {
+                            self.prefs.call_always_on_top = !pinned;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.prefs.call_always_on_top {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            }));
+                            crate::features::save_prefs(self.config_dir.as_deref(), &self.prefs);
+                        }
+                    });
                 }
                 self.watching_fullscreen_ui(ctx);
                 self.camera_fullscreen_ui(ctx);

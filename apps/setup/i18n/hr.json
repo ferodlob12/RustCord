@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Izbrisane su i tvoje postavke, predmemorija i spremljena prijava.",
   "the installed program couldn't be moved aside": "instalirani program nije bilo moguće privremeno premjestiti",
   "{e}; the installed program stays as {path} ({back})": "{e}. Instalirani program ostaje na lokaciji {path} ({back})",
-  "{free} free on {drive}": "{free} slobodno na disku {drive}"
+  "{free} free on {drive}": "{free} slobodno na disku {drive}",
+  "Back": "Natrag"
 }

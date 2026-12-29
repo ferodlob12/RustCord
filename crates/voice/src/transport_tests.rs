@@ -1022,6 +1022,8 @@ async fn our_camera_is_announced_encrypted_and_sent() {
         cursor: false,
         audio: false,
         follow: false,
+        native: (64, 64),
+        share: false,
     };
     let video = crate::screen::Video {
         settings,
@@ -1033,6 +1035,7 @@ async fn our_camera_is_announced_encrypted_and_sent() {
         audio_epoch: Arc::new(AtomicU64::new(0)),
         failure: Arc::default(),
         stats: Arc::default(),
+        user_paused: Arc::new(AtomicBool::new(false)),
     };
     camera_tx.send(Some(video)).unwrap();
     let feeder = tokio::spawn(async move {

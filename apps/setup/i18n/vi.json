@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Các tùy chỉnh, bộ nhớ đệm và thông tin đăng nhập đã lưu cũng đã bị xóa.",
   "the installed program couldn't be moved aside": "không thể tạm chuyển chương trình đã cài sang vị trí khác",
   "{e}; the installed program stays as {path} ({back})": "{e}. Chương trình đã cài vẫn ở {path} ({back})",
-  "{free} free on {drive}": "Ổ {drive} còn trống {free}"
+  "{free} free on {drive}": "Ổ {drive} còn trống {free}",
+  "Back": "Quay lại"
 }

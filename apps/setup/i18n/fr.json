@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Tes paramètres, ton cache et ta session enregistrée ont aussi été supprimés.",
   "the installed program couldn't be moved aside": "impossible de déplacer temporairement le programme installé",
   "{e}; the installed program stays as {path} ({back})": "{e}. Le programme installé reste à l’emplacement {path} ({back})",
-  "{free} free on {drive}": "{free} libres sur {drive}"
+  "{free} free on {drive}": "{free} libres sur {drive}",
+  "Back": "Retour"
 }

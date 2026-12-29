@@ -24,7 +24,7 @@ fn main() {
                 .replace("@VERSION@", &env("CARGO_PKG_VERSION"));
             let path = std::path::Path::new(&env("OUT_DIR")).join("rustcord.rc");
             if std::fs::write(&path, rc).is_ok() {
-                let _ = embed_resource::compile(&path, embed_resource::NONE);
+                embed_resource::compile(&path, embed_resource::NONE);
             }
         }
     }
@@ -235,7 +235,7 @@ fn app_icons() -> Vec<(usize, std::path::PathBuf)> {
         let chosen_path = dir.join(chosen_rel);
         println!("cargo:rerun-if-changed={}", chosen_path.display());
         let resource = if id == "default" { 1 } else { 100 + idx };
-        let resource_field = if is_windows { format!("resource: {resource}, ") } else { String::new() };
+        let resource_field = if is_windows { format!("resource: {resource}, file: None, ") } else { String::new() };
         println!("cargo:rerun-if-changed={}", dir.join(ico).display());
         icos.push((resource, dir.join(ico)));
 

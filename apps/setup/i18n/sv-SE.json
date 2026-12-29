@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Dina inställningar, din cache och din sparade inloggning har också raderats.",
   "the installed program couldn't be moved aside": "det gick inte att flytta det installerade programmet tillfälligt",
   "{e}; the installed program stays as {path} ({back})": "{e}. Det installerade programmet finns kvar på {path} ({back})",
-  "{free} free on {drive}": "{free} ledigt på {drive}"
+  "{free} free on {drive}": "{free} ledigt på {drive}",
+  "Back": "Tillbaka"
 }

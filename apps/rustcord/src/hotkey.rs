@@ -44,6 +44,7 @@ pub enum CustomAction {
     ToggleOverlayLock,
     ActivateOverlayChat,
     ToggleScreenShare,
+    TogglePauseStream,
     NavigateBack,
     NavigateForward,
     ToggleQuickSwitcher,
@@ -56,7 +57,7 @@ pub enum CustomAction {
 
 impl CustomAction {
     /// Selectable actions shown in the dropdown (in Discord's exact order).
-    pub const SELECTABLE: [CustomAction; 19] = [
+    pub const SELECTABLE: [CustomAction; 20] = [
         CustomAction::PushToTalk,
         CustomAction::PushToTalkPriority,
         CustomAction::PushToMute,
@@ -70,6 +71,7 @@ impl CustomAction {
         CustomAction::ToggleOverlayLock,
         CustomAction::ActivateOverlayChat,
         CustomAction::ToggleScreenShare,
+        CustomAction::TogglePauseStream,
         CustomAction::NavigateBack,
         CustomAction::NavigateForward,
         CustomAction::ToggleQuickSwitcher,
@@ -98,6 +100,7 @@ impl CustomAction {
             CustomAction::ToggleOverlayLock => "Toggle Overlay Lock",
             CustomAction::ActivateOverlayChat => "Activate Overlay Chat",
             CustomAction::ToggleScreenShare => "Toggle Screen Share",
+            CustomAction::TogglePauseStream => "Pause / Resume Stream",
             CustomAction::NavigateBack => "Navigate Back",
             CustomAction::NavigateForward => "Navigate Forward",
             CustomAction::ToggleQuickSwitcher => "Toggle QuickSwitcher",
@@ -112,6 +115,7 @@ impl CustomAction {
         match self {
             CustomAction::ToggleScreenShare => Some("Toggle to start/stop streaming in your current voice channel. Streams can only be started with this keybind if RustCord recognizes the game you are currently playing (Settings → Experimental → Detect Running Games)."),
             CustomAction::ToggleStreamerMode => Some("Toggle to enable/disable Streamer Mode."),
+            CustomAction::TogglePauseStream => Some("Pause or resume your active Go Live screen share (stops capture encoding and stream audio)."),
             _ => None,
         }
     }

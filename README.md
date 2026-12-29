@@ -306,7 +306,7 @@ Measured with RustCord 0.4.36 (release build) on Windows 11, logged in to a real
 | RAM, idle on Linux (0.4.54, measured by a user) | ~105 MB of its own, ~245 MB resident with the libraries it maps |
 | CPU, idle | **0.2–1 %** of one core |
 | Account on screen after start | **~0.35 s** |
-| Download (0.4.60) | **77 MB** on Windows (stored uncompressed, so antivirus programs see what it is), 33 MB on Linux, 58 MB on macOS |
+| Download (0.4.61) | **80 MB** on Windows (stored uncompressed, so antivirus programs see what it is), about 34 MB on Linux and 61 MB on macOS |
 
 What 0.4.59 changed, measured in demo mode with 130 servers and messages arriving all the time
 (Windows 11, i5-8400, GTX 1060; CPU in percent of one core, memory as reserved):
@@ -501,17 +501,25 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   Discord's colours (Rust, JS/TS, Python, the C family, Lua, shell, SQL, JSON/YAML/TOML, CSS, diff,
   HTML, and `ansi` with its own colours)
 - Text selected across several messages, links and mentions included, and copied in one go
+- Discord's format bar over selected text, also while you edit a message; long code blocks open in
+  a window of their own with line numbers, wrapping and a language picker
 - Images, files, embeds, stickers, forwarded messages, polls, and an audio player for attachments;
   Spotify links drawn as Spotify's player, which only loads when you press play
 - Emoji (Twemoji, jumbo emoji), reactions, and emoji, GIF and sticker pickers
 - Uploads by button, drag and drop or paste (screenshots, copied pictures and files); pasted text
-  too long for one message goes as message.txt
+  too long for one message goes as message.txt. A picture editor crops, draws, writes and blurs
+  before you send
+- Text in pictures: select it in the image viewer and copy it. It is read on your PC, by Windows,
+  by macOS, or by Tesseract on Linux
+- A media gallery for every chat, and a chat saved to a file (HTML, Markdown or JSON)
+- Emoji drawn as Discord, Apple, Google, Microsoft or Facebook draw them (Settings → Appearance)
 - Discord's message menu and hover toolbar (hold Shift for its extra buttons and a Delete that
   doesn't ask), the red NEW line and the "new messages since…" bar
 - Inbox (Ctrl + I): Unreads, Mentions, Bookmarks, Reminders and Scheduled messages
 - Videos play in the chat; Discord's media viewer, text-file previews and sensitive-media filters
-- Search with Discord's Filters window, sort, history and DM search; keyboard navigation of
-  messages (Tab in the message box) and Discord's shortcuts (Ctrl + / lists them)
+- Search with Discord's Filters window, sort, history and DM search, kept for each server and DM
+  while you look elsewhere; keyboard navigation of messages (Tab in the message box) and Discord's
+  shortcuts (Ctrl + / lists them)
 - Forum channels, threads and the Threads list
 - Slash commands as in Discord: each app's commands as you type `/`, options as pills with member,
   role and channel pickers, a bot's own suggestions, and Discord's checks before sending
@@ -527,7 +535,14 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   membership applications, and apps: the App Directory and apps' commands in message and user menus
 - Several accounts: Switch Accounts in the account menu
 - DMs and group DMs, unread state and mention badges synced with Discord
-- Friends page (online, all, pending, blocked), quick switcher, invites, muting and notification levels
+- Friends page (online, all, pending, blocked), with sorting, filters and labels of your own; quick
+  switcher, invites, muting and notification levels
+- A command palette (Ctrl + Shift + P, or `>` in the quick switcher): settings, status, plugins,
+  themes and more by name
+- Customise Look, in a person's menu: a name, colour and picture of your own for them. Icons of
+  your own for server folders. Both stay on your PC
+- Notification sounds of your own for a server, a channel or a person, Quiet Mode and quiet hours
+- discord:// links and invites open in RustCord (Settings → System)
 - Remembers where you were in every server and chat, also after a restart
 - Desktop notifications, and a tray icon: closing the window leaves RustCord running there, as in
   Discord (System → General → Minimize RustCord to System Tray)
@@ -547,11 +562,16 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   Voice playback adapts its delay to a jittery connection and rebuilds lost packets from the
   next one when the sender includes a copy (Opus FEC)
 - Per-person volume (0–200 %) and local mute, plus server mute, deafen and disconnect with permissions
+- An audio mixer, Microphone Boost, a ring of your own around whoever talks, and a sound of your
+  own when you join. Graphs of ping, jitter and packet loss, and a comparison of the voice regions
+- A DM call you're alone in ends after five minutes
 - Camera video in calls
 - Go Live: share a screen or window at 720p, 1080p, 1440p or source quality, at 15, 30 or 60 fps
   as far as your Nitro or the server's boosts allow, with audio
   (Windows 10 version 2004 or newer, or Linux with PulseAudio or PipeWire); watch other people's
   streams, up to four at once, each playing in its tile, or one on the stage with the call below it
+- Capture cards and cameras as a stream, with their own sound (Go Live → Devices; Windows and
+  Linux), quality presets, and a card with a stream's statistics
 - Games in exclusive fullscreen stay live in your stream on Windows: where Windows 11 can't capture
   such a game (Minecraft Java on an NVIDIA GPU with two screens, for one) and the stream freezes,
   RustCord makes the game's window one pixel taller while you stream it (Voice & Video → Fix Frozen
@@ -594,18 +614,28 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - UI Themes (Settings → Appearance): Classic, Discord's look; macOS, with a see-through window
   (Windows 11), a Dock-like server list and rounder controls; or Horizontal, with the server list
   along the top, so the channels and chat get the full width
-- App Icon (Settings → Appearance): five icons for the window, the tray, the taskbar or Dock, and
-  RustCord's shortcuts
+- Your own look (Settings → Appearance): a theme of up to five colours that can move, an accent
+  colour, a background picture with blur and brightness, single colours, any installed font, and
+  how round corners are. Copy Look and Paste Look share it as text
+- App Icon (Settings → Appearance): five icons, or one in your own colours or from your own
+  picture, for the window, the tray, the taskbar or Dock, RustCord's shortcuts and the Home button
+- Window Layouts (Settings → System): the window's place, size, zoom and lists under a name, to
+  switch between
 - Discord's font (gg sans, downloaded from Discord at the first start), icons and layout sizes, including a resizable sidebar
 - RustCord's menus and settings in all 32 of Discord's languages, following your account's
   language (Settings → Language & Time)
 - Vencord and BetterDiscord themes, a themes folder and wallpapers through [Rencord](#rencord)
 - Game Mode (Settings → System): while a game is open, RustCord shows a blank window or one chat
-  as plain text, and calls, sounds and notifications keep working (off until you pick one)
+  as plain text, and calls, sounds and notifications keep working (off until you pick one, for
+  every game or for single ones)
 - Save memory in the tray (Settings → System): 15 seconds after RustCord is minimized or hidden,
   it lets go of the pictures and videos it holds (off by default)
 - High Performance Mode (Settings → Process Viewer) stops animations and moving pictures, for
-  slower PCs
+  slower PCs; Battery Saver does so while a laptop runs on its battery. The Process Viewer shows
+  what RustCord uses of the memory, the processor and the graphics card
+- Settings backed up to a file, without logins or keys, and restored from it (Settings → System)
+- Safe Mode: hold Shift while RustCord starts (or start it with `--safe-mode`) to leave out
+  plugins, themes and see-through windows once, when something isn't working
 
 </details>
 
@@ -620,7 +650,8 @@ native hooks at the same points instead, and popular plugins are ported to them 
 
 | Plugin | Vencord equivalent | What it does |
 | --- | --- | --- |
-| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history. Ignore lists for users, channels and servers. |
+| MessageFilter | (none) | Hides or folds chat messages by phrase, regular expression or user ID, optionally in one server or channel. Local only. |
+| MessageLogger | MessageLogger | Keeps deleted messages (red text or overlay) and shows edit history. Ignore lists for users, channels and servers. A searchable log stays in memory unless you opt into local storage. |
 | ClearURLs | ClearURLs | Strips tracking parameters (`utm_*`, `fbclid`, `si`, Amazon `/ref=`, …) from links before they're sent. Custom rules supported. |
 | MessageSelect | (none) | Hold Ctrl + Shift and click messages to check them off, then Ctrl + C copies them all; Esc clears. |
 | SilentTyping | SilentTyping | Others don't see "is typing…" from you. |
@@ -629,6 +660,8 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | SendTimestamps | SendTimestamps | Write `HH:MM` in a message and it becomes a live Discord timestamp for today, or tomorrow if the time has passed. |
 | VoiceMessages | VoiceMessages | Hold the microphone button in the message box to record a voice message, let go to send it; drag away or press Escape to cancel. |
 | SpotifyControls | SpotifyControls | A Spotify player above the account panel: play and pause, next and previous, shuffle, repeat, the seek bar, volume and your playlists. Needs Spotify Premium, connected to your Discord account. |
+| VoiceEffects | (none) | Microphone equaliser, pitch, echo, robot and radio effects. Try them with Mic Test. |
+| VolumeBooster | VolumeBooster | Raises the local volume limit for people and streams to 300%, 400% or 500%, with clipping protection. |
 | MicSoundboard | (none) | Where Discord's soundboard can't be used, sounds play through your mic. Also plays another application's live audio through your mic (Windows and Linux), with its own volume. |
 | MemberCount | MemberCount | How many people a server has, and how many are online, in its server-list tooltip and at the top of the member list. |
 | PlatformIndicators | PlatformIndicators | Which devices people are on (desktop, mobile, web or console), beside their names in the member list, DMs and chat. |
@@ -651,7 +684,7 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | BetterFolders | BetterFolders | An open folder's servers get a column of their own beside the server list, plus rules for when folders open and close. |
 | PinDMs | PinDMs | Direct messages sorted into groups of your own, with names and colours, above the rest of the list. |
 | NoPendingCount | NoPendingCount | No count badges for incoming friend requests and message requests (each can be kept). |
-| BetterGifPicker | BetterGifPicker | The GIF picker opens on your favourite GIFs instead of the trending page. |
+| BetterGifPicker | BetterGifPicker | Opens the GIF picker on your favourites, with folders and searchable tags kept on this PC. |
 | ShowHiddenChannels | ShowHiddenChannels | Channels you can't see stay in the channel list with a lock; opening one shows a lock screen. Only what Discord already sent is used, nothing is fetched. |
 | FakeNitro | FakeNitro | Server emoji and stickers you can't use go out as links to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be faked), and such links are drawn as the real thing. Every Go Live resolution and frame rate can be picked; Discord still sets the bitrate. Others see links. |
 | CompressToFit | (none) | A file over your upload limit (10 MB without Nitro, more with Nitro or in a boosted server) is compressed on your PC to fit before it is sent, with a Cancel button: still pictures become JPEGs (transparent parts turn white) and, on Windows, videos become MP4s through Windows' own codecs. The file on disk stays as it is. |
@@ -662,7 +695,10 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | USRBG | USRBG | Custom profile banners from the USRBG database for anyone, without Nitro, on profiles and in voice calls (off by default; asks usrbg.is-hardly.online for its public banner list while enabled). |
 | CharacterCounter | CharacterCounter | Your message's length and Discord's limit (2,000, or 4,000 with Nitro) above the message box, coloured as you get close. |
 | CopyFileContents | CopyFileContents | A button on text file previews copies the file's contents (the first 50 KB of a bigger one). |
+| NewGuildSettings | NewGuildSettings | Applies selected server notification and channel settings once after a successful join in RustCord. |
+| UserHistory | (none) | Earlier names and cached avatars of friends and DM contacts. Local, opt-in and clearable. |
 | FriendsSince | FriendsSince | When you became friends, in a friend's small profile and beside their DM too. |
+| ImageZoom | ImageZoom | Hold the left mouse button in the image viewer for a magnifier. Scroll to zoom, Shift + scroll to resize. |
 | ImageFilename | ImageFilename | A picture's file name (or its whole address) when you hover over it. |
 | RelationshipNotifier | RelationshipNotifier | A notice when a friend, a friend request, a group or a server is gone, also for what went while RustCord was closed. The list it compares with stays on your PC, beside RustCord's other cached account data. |
 | ReplyTimestamp | ReplyTimestamp | When the message someone replied to was sent, in the line above the reply. |
@@ -684,15 +720,28 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | ShowAllMessageButtons | ShowAllMessageButtons | Expand the message hover toolbar without holding Shift, keeping the More menu. |
 | ViewRaw | ViewRaw | Copy locally cached message, channel and server JSON from context menus. |
 | MessageLatency | MessageLatency | Show estimated send delays when messages have a usable timestamp nonce. |
+| IrcColors | IrcColors | Gives everyone's name in chat a colour of its own, always the same one, as IRC clients do. |
+| RoleColorEverywhere | RoleColorEverywhere | Role colours for mentions in chat and for the people in voice channels too. |
+| MessageClickActions | MessageClickActions | Double-click a message to edit it or reply to it; hold Backspace and click to delete it. |
+| QuickReply | QuickReply | Ctrl + ↑ in the message box replies to the newest message, and to the one above it with each press; Ctrl + ↓ goes back. |
+| RevealAllSpoilers | RevealAllSpoilers | Ctrl + click a spoiler to reveal every one in the message, Ctrl + Shift + click for the whole chat. |
+| GifPaste | GifPaste | A GIF you pick goes into the message box as a link instead of being sent at once. |
+| FavoriteEmojiFirst | FavoriteEmojiFirst | Your favourite emoji come first when you type `:`. |
+| BlurNSFW | BlurNSFW | Pictures in age-restricted channels are blurred until you point at them. |
+| UserVoiceShow | UserVoiceShow | A speaker beside the names of people who are in a voice channel; which one, in the tooltip. |
+| VcNarrator | VcNarrator | Says aloud who joins and leaves the voice channel you're in, with your system's own voice. |
+| CustomIdle | CustomIdle | How long it takes until your status turns to Idle by itself, or never. |
+| SortFriendRequests | SortFriendRequests | Friend requests are sorted by when they came, the newest first. |
 | CopyMessageTimestamp | (none) | Copy a message timestamp as Discord full-date markup. |
 | CopyMessageQuote | (none) | Copy message text as a Markdown blockquote without sending anything. |
 | CopyAttachmentLinks | (none) | Copy non-spoiler HTTPS attachment links from a message. |
 | AutoDNDWhilePlaying | AutoDNDWhilePlaying | Changes your status while a game is running and puts yours back afterwards. Needs Detect Running Games. |
 | OnePingPerDM | OnePingPerDM | Play only one notification sound per unread DM or group DM, with optional mention exceptions. |
 | StreamerModeOnStream | StreamerModeOnStream | Automatically enable Streamer Mode while sharing your own screen in a Discord call. |
+| AutoClaimGifts | (none) | Claims every gift in the chat you have open. Discord doesn't allow automating an account, so using it is at your own risk. |
 | DoNotTrack | (none) | One switch for no activity at all: no game detection, no local Rich Presence connections, nothing shared about what you play or listen to, and no RustCord badge. |
 | BetterSessions | BetterSessions | Enhances the sessions (devices) menu: exact last-used timestamps, custom names saved on your PC, NEW badges for sessions first seen, and optional background checks with a desktop notification for new sessions. |
-| CustomRPC | CustomRPC | A Rich Presence you write yourself: type, application name and ID, lines and links, images, buttons, party size and timestamps, in a grouped settings form. |
+| CustomRPC | CustomRPC | Named Rich Presence profiles you write yourself: type, application name and ID, lines and links, images, buttons, party size and timestamps, in a grouped settings form. |
 | MusicRichPresence | MusicRichPresence | Shows what you are listening to from Last.fm, ListenBrainz or a self-hosted ListenBrainz-compatible server as your Discord status (Playing or Listening to), with cover art, links and an optional profile button. |
 
 Plugins are switched on and configured in **⚙ → Rencord Plugins**. It shows a box for each kind
@@ -701,6 +750,9 @@ Privacy & Safety, Utility, and Your Plugins); a box opens its plugins as tiles, 
 the plugin's settings. The search box looks through every plugin and its settings at once.
 MessageLogger and ClearURLs start on; the rest start off. A plugin that crashes is turned off
 instead of taking RustCord down.
+
+**Plugin Profiles…** keeps sets of plugins with their settings to switch between, and
+**Resource Use…** shows how much time each plugin's code has taken.
 
 **Your own plugins:** RustCord also runs small WebAssembly plugins, which can change a message's
 text before it is sent. Only enable code you trust.
@@ -793,7 +845,10 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   and every 6 hours, it asks latency.discord.media for the nearest voice regions and pings the
   test servers listed there (a few dozen small UDP packets), so calls start in the region that
   answers fastest. No token or account data goes with it
-- jsDelivr, for the Twemoji images (it sees your IP address and which emoji are drawn)
+- jsDelivr, for the emoji images: Discord's own (Twemoji), or those of the Emoji Style you pick in
+  Settings → Appearance (it sees your IP address and which emoji are drawn)
+- Discord's list of harmful sites, a file on its CDN, when the "Leaving RustCord" window opens
+  and at most once a day. The link is looked up in it on your PC
 - the hosts of images, link previews and media players in messages (YouTube, Spotify, Twitch,
   Tenor and so on), as Discord's own client does, and hCaptcha or Cloudflare Turnstile
   (challenges.cloudflare.com) when Discord asks for a captcha
@@ -823,7 +878,8 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   minute after it starts, every 6 hours, and when rustcord.app names a new version, unless you
   turn off both Update automatically and Announce new versions in Settings → About. A copy that
   wasn't installed asks only once Check for new versions is switched on there (off by default).
-  It sends nothing about you or your account.
+  Go Back… (Settings → About) puts the release before yours back the same way. It sends nothing
+  about you or your account.
 - rustcord.app, under the same settings: every 5 minutes RustCord reads the newest version number
   from a small file there, so that updates arrive within minutes. It sends nothing about you or
   your account; Cloudflare, which hosts the site, sees your IP address, as any web host does.

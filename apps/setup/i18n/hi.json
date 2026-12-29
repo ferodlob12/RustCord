@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "आपकी सेटिंग्स, कैश और सेव किया गया लॉगिन भी डिलीट हो गए।",
   "the installed program couldn't be moved aside": "इंस्टॉल किए गए प्रोग्राम को कुछ समय के लिए दूसरी जगह नहीं ले जा सके",
   "{e}; the installed program stays as {path} ({back})": "{e}। इंस्टॉल किया गया प्रोग्राम {path} में ही है ({back})",
-  "{free} free on {drive}": "{drive} पर {free} जगह खाली है"
+  "{free} free on {drive}": "{drive} पर {free} जगह खाली है",
+  "Back": "पीछे"
 }

@@ -27,7 +27,7 @@ const RATE_LIMIT_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const RATE_LIMIT_FALLBACK: Duration = Duration::from_secs(60);
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const ASSET_RETRY: Duration = Duration::from_secs(60);
-const MUSICBRAINZ_UA: &str = concat!("RustCord/", env!("CARGO_PKG_VERSION"), " (https://github.com/VRonGitHub/RustCord)");
+const MUSICBRAINZ_UA: &str = concat!("RustCord/", env!("CARGO_PKG_VERSION"), " (https://github.com/ferodlob12/RustCord)");
 
 /// A settings change or logout from the client. `config` None clears the
 /// activity and stops polling.

@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Smazalo se i tvoje nastavení, mezipaměť a uložené přihlášení.",
   "the installed program couldn't be moved aside": "nainstalovaný program se nepodařilo dočasně přesunout jinam",
   "{e}; the installed program stays as {path} ({back})": "{e}. Nainstalovaný program zůstává v umístění {path} ({back})",
-  "{free} free on {drive}": "Volné místo na {drive} je {free}"
+  "{free} free on {drive}": "Volné místo na {drive} je {free}",
+  "Back": "Zpět"
 }

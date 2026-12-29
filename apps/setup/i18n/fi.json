@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Myös asetuksesi, välimuisti ja tallennetut kirjautumistietosi poistettiin.",
   "the installed program couldn't be moved aside": "asennettua ohjelmaa ei voitu siirtää väliaikaisesti sivuun",
   "{e}; the installed program stays as {path} ({back})": "{e}. Asennettu ohjelma jää sijaintiin {path} ({back})",
-  "{free} free on {drive}": "Asemalla {drive} on {free} vapaana"
+  "{free} free on {drive}": "Asemalla {drive} on {free} vapaana",
+  "Back": "Takaisin"
 }

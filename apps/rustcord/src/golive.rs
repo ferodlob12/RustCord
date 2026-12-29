@@ -8,6 +8,9 @@
 //! crate's `start_stream` / `watch_stream`). STREAM_UPDATE lists viewers;
 //! STREAM_DELETE ends it. Who is live comes from `self_stream` in voice states.
 
+mod overlay;
+pub mod presets;
+
 use crate::app::RustCord;
 use crate::backend::Command;
 use crate::live_picture::LivePicture;
@@ -68,6 +71,7 @@ fn delete_reason(reason: Option<&str>) -> Option<&'static str> {
 /// The second voice connection's credentials, as they arrive.
 #[derive(Default)]
 struct Setup {
+    ping: Option<u32>,
     /// (rtc_server_id, rtc_channel_id) from STREAM_CREATE.
     rtc: Option<(u64, u64)>,
     /// (token, endpoint) from STREAM_SERVER_UPDATE.
@@ -378,11 +382,15 @@ struct StreamCell {
 /// still of each. Stream Mode, quality and "Mute stream audio" live in the
 /// Voice & Video preferences (voice.json), so the next stream starts with them.
 pub struct SharePicker {
+    preset_name: String,
     sources: Option<Result<Vec<voice::ScreenSource>, String>>,
+    /// Capture cards and cameras, asked for the first time their tab shows (`asked`).
+    devices: Option<Vec<voice::ScreenSource>>,
+    devices_asked: bool,
+    tx: std::sync::mpsc::Sender<PickerMsg>,
     rx: std::sync::mpsc::Receiver<PickerMsg>,
     thumbs: HashMap<String, egui::TextureHandle>,
-    /// The Applications tab (Discord's first) rather than Entire Screen.
-    windows_tab: bool,
+    tab: ShareTab,
     /// The ⚙ Options menu while open: the frame it opened, and the submenu
     /// shown with the top of the row that opened it.
     options: Option<(u64, Option<(OptionsSub, f32)>)>,
@@ -394,9 +402,20 @@ pub struct SharePicker {
     opened: u64,
 }
 
+/// The Go Live window's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ShareTab {
+    Applications,
+    /// On Linux: whatever the desktop's own picker offers.
+    Screens,
+    /// Capture cards and cameras.
+    Devices,
+}
+
 /// Custom's submenus in the Options menu, and Stream Audio's (Linux).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OptionsSub {
+    Presets,
     Resolution,
     FrameRate,
     Apps,
@@ -411,6 +430,7 @@ enum Playing {
 
 enum PickerMsg {
     Sources(Result<Vec<voice::ScreenSource>, String>),
+    Devices(Vec<voice::ScreenSource>),
     Thumb(String, voice::VideoFrame),
 }
 
@@ -556,19 +576,24 @@ impl RustCord {
         if !self.can_go_live() && !self.can_change_stream() {
             return;
         }
-        let windows_tab = LISTS_WINDOWS && self.go_live.as_ref().is_none_or(|g| g.source.is_window);
+        let tab = match self.go_live.as_ref().map(|g| &g.source) {
+            Some(source) if source.is_device() => ShareTab::Devices,
+            source if LISTS_WINDOWS && source.is_none_or(|s| s.is_window) => ShareTab::Applications,
+            _ => ShareTab::Screens,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
+        let sources_tx = tx.clone();
         let ctx = self.ctx.clone();
         // Listing windows and grabbing a still of each takes a moment: off the UI thread.
         let _ = std::thread::Builder::new().name("rustcord-share-sources".into()).spawn(move || {
             let sources = voice::screen_sources();
             let list = sources.clone().unwrap_or_default();
-            let _ = tx.send(PickerMsg::Sources(sources));
+            let _ = sources_tx.send(PickerMsg::Sources(sources));
             ctx.request_repaint();
             for s in list {
                 // Discord asks for 447x251 stills.
                 if let Some(f) = voice::screen_thumbnail(&s, 448) {
-                    if tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
+                    if sources_tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -588,10 +613,14 @@ impl RustCord {
             (prefs.stream_resolution, prefs.stream_fps) = (720, 30);
         }
         self.share_picker = Some(SharePicker {
+            preset_name: String::new(),
             sources: None,
+            devices: None,
+            devices_asked: false,
+            tx,
             rx,
             thumbs: HashMap::new(),
-            windows_tab,
+            tab,
             options: None,
             playing: Playing::Unlisted,
             audio_apps: voice::stream_audio_choice(),
@@ -805,6 +834,9 @@ impl RustCord {
         if let Some(g) = self.go_live.as_mut() {
             g.paused = !g.paused;
             let (key, paused) = (g.key.clone(), g.paused);
+            if let Some(h) = &g.handle {
+                h.set_own_paused(paused);
+            }
             self.backend.send(Command::StreamSetPaused { key, paused });
         }
     }
@@ -1055,6 +1087,9 @@ impl RustCord {
                     g.viewers = ids(&d["viewer_ids"]);
                     if let Some(p) = paused {
                         g.paused = p;
+                        if let Some(h) = &g.handle {
+                            h.set_own_paused(p);
+                        }
                     }
                     if g.connected {
                         note(before, g.viewers.len());
@@ -1146,7 +1181,10 @@ impl RustCord {
     pub fn on_stream_handle(&mut self, gen: u64, own: Option<Arc<voice::StreamHandle>>, watch: Option<Arc<voice::WatchHandle>>) {
         match (own, watch) {
             (Some(h), _) => match self.go_live.as_mut().filter(|g| g.gen == gen) {
-                Some(g) => g.handle = Some(h),
+                Some(g) => {
+                    h.set_own_paused(g.paused);
+                    g.handle = Some(h);
+                }
                 None => h.stop(),
             },
             (_, Some(h)) => match self.watching.iter_mut().find(|w| w.gen == gen) {
@@ -1193,7 +1231,13 @@ impl RustCord {
                     log::info!("watch: connected (stream {gen})");
                 }
             }
-            voice::StreamEvent::Ping(_) => {}
+            voice::StreamEvent::Ping(ms) => {
+                if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
+                    g.setup.ping = Some(ms);
+                } else if let Some(w) = self.watching.iter_mut().find(|w| w.gen == gen) {
+                    w.setup.ping = Some(ms);
+                }
+            }
             voice::StreamEvent::Changed { error } => {
                 let Some(g) = self.go_live.as_mut().filter(|_| mine) else { return };
                 let change = g.changing.take();
@@ -1440,7 +1484,6 @@ impl RustCord {
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return out };
         let (connected, size, tex, channel, muted, paused) = (w.connected, w.size, w.frame.drawn(&ctx), w.channel, w.muted, w.paused);
         let (zoom, cover, mut pan) = (w.zoom, w.cover, w.pan);
-        let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
         // Zoomed in, the picture can be dragged about (Discord's repositioning).
         let sense = if zoom > 1.0 { Sense::click_and_drag() } else { Sense::click() };
         let resp = ui.interact(rect, egui::Id::new(("watch_video", streamer.0)), sense);
@@ -1480,7 +1523,10 @@ impl RustCord {
             p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Stream paused"), bold_font(if small { 13.0 } else { 16.0 }), Color32::WHITE);
         }
         // Stream Info, top-left, while the pointer is on it (unless Stream Info Overlay is off).
-        if hovered && tex.is_some() && !small && !self.voice_ui.prefs.hide_stream_info {
+        if self.voice_ui.prefs.stream_statistics {
+            self.stream_overlay(ui, rect, Some(streamer));
+        } else if hovered && tex.is_some() && !small && !self.voice_ui.prefs.hide_stream_info {
+            let stats = self.watching.iter().find(|w| w.streamer == streamer).and_then(|w| w.handle.as_ref()).map(|h| h.stats()).unwrap_or_default();
             let rows = [
                 ("Video Codec:", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
                 ("Resolution:", if stats.width > 0 { format!("{} x {}", stats.width, stats.height) } else { format!("{} x {}", size.0, size.1) }),
@@ -1548,11 +1594,11 @@ impl RustCord {
         self.set_call_fullscreen(on);
     }
 
-    /// `streamer`'s stream volume (0–2), applied at once; remembered for that
+    /// `streamer`'s stream volume (0–5), applied at once; remembered for that
     /// streamer and saved when `save` (the slider let go).
     pub fn set_watch_volume(&mut self, streamer: Id, v: f32, save: bool) {
         let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) else { return };
-        w.volume = v.clamp(0.0, 2.0);
+        w.volume = v.clamp(0.0, f32::from(voice::volume_limit()) / 100.0);
         if let Some(h) = &w.handle {
             h.set_volume(w.playback_volume());
         }
@@ -1614,7 +1660,7 @@ impl RustCord {
 
     /// The volume of `streamer`'s stream in percent, while you watch it.
     pub fn watched_stream_volume(&self, streamer: Id) -> Option<f32> {
-        self.watching.iter().find(|w| w.streamer == streamer).map(|w| w.volume * 100.0)
+        self.watching.iter().find(|w| w.streamer == streamer).map(|w| (w.volume * 100.0).clamp(0.0, f32::from(voice::volume_limit())))
     }
 
     /// Whether `streamer`'s stream is the one shown full screen.
@@ -2113,8 +2159,8 @@ impl RustCord {
         }
     }
 
-    /// Discord's Go Live window, the one its desktop app opens: Applications
-    /// and Entire Screen tabs over a still of each (clicking one goes live),
+    /// Discord's Go Live window, the one its desktop app opens: Applications,
+    /// Entire Screen and Devices tabs over a still of each (clicking one goes live),
     /// and along the bottom what the stream will be ("Gaming", "Smoother video
     /// • 720p • 30fps") beside ⚙ Options: Stream Mode, Custom's Screen
     /// Resolution and Frame Rate, and Mute stream audio. Without Nitro,
@@ -2128,6 +2174,7 @@ impl RustCord {
         let mut preset = saved.stream_preset;
         let mut custom = voice::StreamQuality { max_height: saved.stream_resolution, fps: saved.stream_fps };
         let mut mute = saved.mute_stream_audio;
+        let mut presets_changed = false;
         let Some(pk) = self.share_picker.as_mut() else { return };
         if let Playing::Listing(rx) = &pk.playing {
             match rx.try_recv() {
@@ -2140,6 +2187,7 @@ impl RustCord {
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => pk.sources = Some(s),
+                PickerMsg::Devices(d) => pk.devices = Some(d),
                 PickerMsg::Thumb(id, f) => {
                     let mut still = LivePicture::default();
                     still.show(ctx, "share-thumb", &f, false);
@@ -2147,6 +2195,18 @@ impl RustCord {
                         pk.thumbs.insert(id, tex);
                     }
                 }
+            }
+        }
+        if pk.tab == ShareTab::Devices && !std::mem::replace(&mut pk.devices_asked, true) {
+            // Asking the system takes a moment: off the UI thread. (Nothing is opened for it:
+            // a webcam's light stays off until it is picked.)
+            let (tx, wake) = (pk.tx.clone(), ctx.clone());
+            let listing = std::thread::Builder::new().name("rustcord-share-devices".into()).spawn(move || {
+                let _ = tx.send(PickerMsg::Devices(voice::share_devices()));
+                wake.request_repaint();
+            });
+            if listing.is_err() {
+                pk.devices = Some(Vec::new());
             }
         }
         let screen = ctx.screen_rect();
@@ -2177,7 +2237,7 @@ impl RustCord {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     // The tabs: Discord's pill bar across the top. Where the desktop picks the
-                    // window (Linux) there are no windows to list, so it says so instead.
+                    // window (Linux) there are no windows to list, so its picker has one tab.
                     let (header, _) = ui.allocate_exact_size(vec2(width, 70.0), Sense::hover());
                     let p = ui.painter().clone();
                     let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0 - if LISTS_WINDOWS { 46.0 } else { 0.0 }, 38.0));
@@ -2207,40 +2267,38 @@ impl RustCord {
                                 }
                             });
                         }
-                        p.rect_filled(bar, 12.0, t.bg_tertiary);
-                        let tab_width = (bar.width() - 12.0) / 2.0;
-                        for (i, (windows, label)) in [(true, "Applications"), (false, "Entire Screen")].into_iter().enumerate() {
-                            let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
-                            let resp = ui.interact(r, egui::Id::new(("share_tab", windows)), Sense::click());
-                            let on = pk.windows_tab == windows;
-                            if on {
-                                p.rect_filled(r, 8.0, t.surface_high);
-                            } else if resp.hovered() {
-                                p.rect_filled(r, 8.0, overlay(0.12));
-                            }
-                            let fg = if on { t.header_primary } else { t.interactive_normal };
-                            let g = p.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
-                            let left = r.center().x - (24.0 + g.size().x) / 2.0;
-                            let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
-                            if windows {
-                                paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary });
-                            } else {
-                                p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
-                            }
-                            p.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                pk.windows_tab = windows;
-                            }
-                        }
+                    }
+                    let tabs: &[(ShareTab, &str)] = if LISTS_WINDOWS {
+                        &[(ShareTab::Applications, "Applications"), (ShareTab::Screens, "Entire Screen"), (ShareTab::Devices, "Devices")]
                     } else {
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            crate::i18n::tr("Your desktop asks which screen or window to share.").into(),
-                            medium(14.0),
-                            t.text_muted,
-                        );
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(bar.width());
-                        let g = p.layout_job(job);
-                        p.galley(bar.center() - g.size() / 2.0, g, t.text_muted);
+                        &[(ShareTab::Screens, "Screen or window"), (ShareTab::Devices, "Devices")]
+                    };
+                    p.rect_filled(bar, 12.0, t.bg_tertiary);
+                    let tab_width = (bar.width() - 4.0 - 4.0 * tabs.len() as f32) / tabs.len() as f32;
+                    for (i, (tab, label)) in tabs.iter().enumerate() {
+                        let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
+                        let resp = ui.interact(r, egui::Id::new(("share_tab", tab)), Sense::click());
+                        crate::ui::a11y(&resp, egui::WidgetType::Button, crate::i18n::tr(label));
+                        let on = pk.tab == *tab;
+                        if on {
+                            p.rect_filled(r, 8.0, t.surface_high);
+                        } else if resp.hovered() {
+                            p.rect_filled(r, 8.0, overlay(0.12));
+                        }
+                        let fg = if on { t.header_primary } else { t.interactive_normal };
+                        let text = p.with_clip_rect(r.intersect(p.clip_rect()));
+                        let g = text.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
+                        let left = (r.center().x - (24.0 + g.size().x) / 2.0).max(r.left() + 4.0);
+                        let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
+                        match tab {
+                            ShareTab::Applications => paint_window_icon(&text, glyph, fg, if on { t.surface_high } else { t.bg_tertiary }),
+                            ShareTab::Screens => _ = text.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg),
+                            ShareTab::Devices => _ = text.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), fg),
+                        }
+                        text.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            pk.tab = *tab;
+                        }
                     }
                     // The sources: two to a row, 16 apart and at most 447 wide
                     // (Discord's grid), 24 between rows.
@@ -2253,17 +2311,38 @@ impl RustCord {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
                             };
-                            match &pk.sources {
-                                None => {
+                            if pk.tab == ShareTab::Screens && !LISTS_WINDOWS {
+                                let text = RichText::new(crate::i18n::tr("Your desktop asks which screen or window to share.")).size(14.0).color(t.text_muted);
+                                ui.vertical_centered(|ui| ui.label(text));
+                                ui.add_space(16.0);
+                            }
+                            let shown = match (pk.tab, &pk.devices, &pk.sources) {
+                                (ShareTab::Devices, None, _) | (ShareTab::Applications | ShareTab::Screens, _, None) => {
                                     ui.add_space(64.0);
                                     ui.vertical_centered(|ui| ui.spinner());
+                                    None
                                 }
-                                Some(Err(e)) => note(ui, &crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)])),
-                                Some(Ok(list)) => {
-                                    let shown: Vec<&voice::ScreenSource> = list.iter().filter(|s| s.is_window == pk.windows_tab).collect();
+                                (ShareTab::Devices, Some(list), _) => {
+                                    if list.is_empty() {
+                                        note(ui, crate::i18n::tr("No capture cards or cameras found."));
+                                    }
+                                    Some(list.iter().collect())
+                                }
+                                (_, _, Some(Err(e))) => {
+                                    note(ui, &crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)]));
+                                    None
+                                }
+                                (tab, _, Some(Ok(list))) => {
+                                    let shown: Vec<&voice::ScreenSource> = list.iter().filter(|s| s.is_window == (tab == ShareTab::Applications)).collect();
                                     if shown.is_empty() {
                                         note(ui, crate::i18n::tr("Nothing to share here."));
                                     }
+                                    Some(shown)
+                                }
+                            };
+                            match shown {
+                                None => {}
+                                Some(shown) => {
                                     let tile = ((width - 64.0) / 2.0).min(447.0).floor();
                                     let thumb_height = (tile * 9.0 / 16.0).round();
                                     for pair in shown.chunks(2) {
@@ -2392,6 +2471,10 @@ impl RustCord {
                             .fold(0.0, f32::max);
                         ui.set_width((longest + 50.0).clamp(OPTIONS_MENU_WIDTH, 320.0));
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        let resp = menu_submenu_row(ui, &t, crate::i18n::tr("Saved presets"), sub.is_some_and(|(s, _)| s == OptionsSub::Presets));
+                        if resp.hovered() || resp.clicked() {
+                            sub = Some((OptionsSub::Presets, resp.rect.top()));
+                        }
                         menu_heading(ui, &t, crate::i18n::tr("Stream Mode"));
                         for (value, detail) in modes {
                             let resp = menu_radio(ui, &t, crate::i18n::tr(preset_name(value)), detail.as_deref(), preset == value, false, None);
@@ -2429,9 +2512,9 @@ impl RustCord {
                 });
             let menu = menu.response.rect;
             let mut submenu = Rect::NOTHING;
-            let shown = |which: OptionsSub| if which == OptionsSub::Apps { PICKS_APPS && !mute } else { preset == PRESET_CUSTOM };
+            let shown = |which: OptionsSub| if which == OptionsSub::Apps { PICKS_APPS && !mute } else { which == OptionsSub::Presets || preset == PRESET_CUSTOM };
             if let Some((which, top)) = sub.filter(|(which, _)| shown(*which)) {
-                let sub_width = if which == OptionsSub::Apps { OPTIONS_APPS_WIDTH } else { OPTIONS_SUB_WIDTH };
+                let sub_width = if which == OptionsSub::Apps { OPTIONS_APPS_WIDTH } else if which == OptionsSub::Presets { 280.0 } else { OPTIONS_SUB_WIDTH };
                 if which == OptionsSub::Apps && matches!(pk.playing, Playing::Unlisted) {
                     // Asking the sound server takes a moment: off the UI thread.
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -2454,6 +2537,9 @@ impl RustCord {
                         ui.set_width(sub_width);
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         match which {
+                            OptionsSub::Presets => {
+                                presets_changed = presets::menu(ui, &t, &mut self.voice_ui.prefs.saved_streams, &mut pk.preset_name, &mut preset, &mut custom, premium, tier);
+                            }
                             OptionsSub::Resolution => {
                                 for height in [720u32, 1080, 1440, 0] {
                                     let lock = needs(height, custom.fps);
@@ -2489,7 +2575,7 @@ impl RustCord {
         }
         let chosen = (preset, custom.max_height, custom.fps, mute);
         let prefs = &mut self.voice_ui.prefs;
-        if (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) != chosen {
+        if presets_changed || (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) != chosen {
             (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) = chosen;
             self.voice_ui.changed();
         }
@@ -2527,7 +2613,7 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
             egui::Image::new((tex.id(), r.size())).rounding(Rounding::same(if fills { 8.0 } else { 0.0 })).paint_at(ui, r);
         }
         None => {
-            p.text(thumb.center(), Align2::CENTER_CENTER, SCREEN, icon_font(32.0), t.text_muted);
+            p.text(thumb.center(), Align2::CENTER_CENTER, if source.is_device() { crate::camera::CAMERA } else { SCREEN }, icon_font(32.0), t.text_muted);
         }
     }
     if hovered {
@@ -2542,7 +2628,7 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
     if source.is_window {
         paint_window_icon(&p, glyph, t.interactive_normal, t.surface_high);
     } else {
-        p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), t.interactive_normal);
+        p.text(glyph.center(), Align2::CENTER_CENTER, if source.is_device() { crate::camera::CAMERA } else { SCREEN }, icon_font(16.0), t.interactive_normal);
     }
     let room = cell.width() - 24.0;
     let name = source_name(source);

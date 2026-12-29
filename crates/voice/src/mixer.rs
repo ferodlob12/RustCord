@@ -113,11 +113,12 @@ impl Mixer {
         let mut output = [0.0; 960];
         let mut active = false;
         let mut heard = false;
+        let limit = crate::volume_limit();
         for speaker in &mut self.speakers {
             let gain = f32::from(
                 volumes
                     .get(&speaker.user)
-                    .map_or(100, |percent| (*percent).min(200)),
+                    .map_or(100, |percent| (*percent).min(limit)),
             ) / 100.0;
             let mut energy = 0.0;
             let mut filled = 0;
@@ -182,10 +183,13 @@ impl Mixer {
             }
             speaker.activity = crate::activity::hold(energy, speaker.activity);
         }
-        // Many people talking at once are softly limited rather than hard-clipped.
-        output
-            .iter_mut()
-            .for_each(|sample| *sample = crate::audio::soft_limit(*sample));
+        // Many people talking at once are softly limited rather than hard-clipped
+        // (when VolumeBooster is active, limiting happens after summing in audio.rs).
+        if limit == 200 {
+            output
+                .iter_mut()
+                .for_each(|sample| *sample = crate::audio::soft_limit(*sample));
+        }
         (active.then_some(output), heard)
     }
 }

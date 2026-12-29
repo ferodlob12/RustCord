@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Au fost șterse și setările, memoria cache și sesiunea salvată.",
   "the installed program couldn't be moved aside": "programul instalat nu a putut fi mutat temporar",
   "{e}; the installed program stays as {path} ({back})": "{e}. Programul instalat rămâne în {path} ({back})",
-  "{free} free on {drive}": "{free} disponibili pe {drive}"
+  "{free} free on {drive}": "{free} disponibili pe {drive}",
+  "Back": "Înapoi"
 }

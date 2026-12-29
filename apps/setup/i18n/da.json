@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Dine indstillinger, din cache og dit gemte login blev også slettet.",
   "the installed program couldn't be moved aside": "det installerede program kunne ikke flyttes midlertidigt",
   "{e}; the installed program stays as {path} ({back})": "{e}. Det installerede program bliver liggende på {path} ({back})",
-  "{free} free on {drive}": "{free} ledig på {drive}"
+  "{free} free on {drive}": "{free} ledig på {drive}",
+  "Back": "Tilbage"
 }

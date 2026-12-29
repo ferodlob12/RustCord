@@ -1,8 +1,11 @@
 //! Inline audio attachment player (one track at a time, like Discord), and Discord's own
 //! sounds: the call cues (mute, deafen, join, leave…) and the message sound.
 
+mod output;
+
+use std::sync::Mutex;
 use rodio::source::SeekError;
-use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as Sink, SampleRate, Source};
+use rodio::{ChannelCount, Decoder, Player as Sink, SampleRate, Source};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -148,7 +151,23 @@ pub fn waveform_bars(waveform: &str, bars: usize) -> Vec<f32> {
 pub struct Playing {
     pub url: String,
     sink: Sink,
+    position: Arc<Mutex<Position>>,
     pub duration: Option<Duration>,
+}
+
+// Player::try_seek waits for the device callback, which may have stopped.
+// Pass just the latest request to the decoder instead, even while paused.
+#[derive(Default)]
+struct Position {
+    at: Duration,
+    seek: Option<Duration>,
+}
+
+impl Playing {
+    fn position(&self) -> Duration {
+        let pos = self.position.lock().unwrap_or_else(|e| e.into_inner());
+        pos.seek.unwrap_or(pos.at)
+    }
 }
 
 /// The speakers are let go this long after the last sound stopped: an open
@@ -159,12 +178,9 @@ const CACHE_BYTES: usize = 32 << 20;
 
 #[derive(Default)]
 pub struct AudioPlayer {
-    output: Option<MixerDeviceSink>,
+    output: Option<output::Output>,
     /// Selected speaker device id (`None`: system default).
     output_device: Option<String>,
-    /// Last seen OS default output device id when following system default.
-    default_output_id: Option<String>,
-    default_output_checked: Option<Instant>,
     /// Sounds started and left to play out (cues, the soundboard): kept to
     /// know when the output falls quiet.
     effects: Vec<(Option<u64>, Sink)>,
@@ -193,6 +209,16 @@ pub struct AudioPlayer {
     /// The looping call sound (outgoing "calling" or incoming "ringing").
     ring: Option<(Cue, Sink)>,
 }
+
+/// Whether RustCord can play a file, and why not.
+pub fn playable(bytes: Arc<[u8]>) -> Result<(), String> {
+    open(bytes).map(drop)
+}
+
+/// Whose effect a message sound of your own is: nobody's (no account is 0).
+const OWN_SOUND: u64 = 0;
+/// And a spoken line's (no account is 1 either).
+const SPOKEN: u64 = 1;
 
 /// The sounds Discord's client plays, when it plays them. They are Discord's own files,
 /// fetched from Discord (`discord.com/assets`) once and cached; they are not part of
@@ -417,7 +443,7 @@ impl AudioPlayer {
             Some(p) if !p.sink.empty() => TrackState {
                 playing: !p.sink.is_paused(),
                 loading,
-                position: p.sink.get_pos(),
+                position: p.position(),
                 duration: p.duration,
             },
             Some(p) => TrackState { playing: false, loading, position: Duration::ZERO, duration: p.duration },
@@ -439,30 +465,29 @@ impl AudioPlayer {
             old.sink.stop();
         }
 
-        if self.output.is_none() {
-            let mut out = open_sink(self.output_device.as_deref())
-                .map_err(|e| crate::i18n::trf("No audio output device: {e}", &[("e", &e)]))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-
-        let output = self.output.as_ref().expect("output initialised");
+        let output = self.open_output().ok_or_else(|| crate::i18n::tr("No audio output device"))?;
 
         let source = open(bytes).map_err(|e| crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]))?;
         let duration = source.total_duration();
 
-        let sink = Sink::connect_new(output.mixer());
+        let sink = Sink::connect_new(&output);
         sink.set_volume(self.volume(url).gain());
-        sink.append(source);
-        sink.play(); // force start - connect_new can leave it paused on first open
-        // Parked when the speakers closed: on from where it was.
-        if let Some((_, at, _)) = self.parked.take().filter(|(u, _, _)| u == url) {
-            let _ = sink.try_seek(at);
-        }
+        let seek = self.parked.take().filter(|(u, _, _)| u == url).map(|(_, at, _)| at);
+        let position = Arc::new(Mutex::new(Position { at: Duration::ZERO, seek }));
+        let read = position.clone();
+        sink.append(source.track_position().periodic_access(Duration::from_millis(5), move |source| {
+            let seek = read.lock().unwrap_or_else(|e| e.into_inner()).seek.take();
+            if let Some(at) = seek {
+                let _ = source.try_seek(at);
+            }
+            read.lock().unwrap_or_else(|e| e.into_inner()).at = source.get_pos();
+        }));
+        sink.play();
 
         self.current = Some(Playing {
             url: url.to_string(),
             sink,
+            position,
             duration,
         });
         if let Some((_, fraction)) = self.start_at.take().filter(|(u, _)| u == url) {
@@ -473,21 +498,11 @@ impl AudioPlayer {
         Ok(())
     }
 
-    /// A paused sink playing `source` (a video's sound, decoded as it plays).
-    pub fn open_source_sink<S>(&mut self, source: S) -> Result<Sink, String>
-    where
-        S: Source + Send + 'static,
-    {
-        if self.output.is_none() {
-            let mut out = open_sink(self.output_device.as_deref()).map_err(|e| crate::i18n::trf("No audio output device: {e}", &[("e", &e)]))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-        let output = self.output.as_ref().expect("output initialised");
-        let sink = Sink::connect_new(output.mixer());
+    /// Only hand over the video decoder once the speakers are ready.
+    pub fn video_sink(&mut self) -> Option<Sink> {
+        let sink = Sink::connect_new(&self.open_output()?);
         sink.pause();
-        sink.append(source);
-        Ok(sink)
+        Some(sink)
     }
 
     /// Remember a downloaded audio file. Only the last few are kept: each
@@ -548,7 +563,7 @@ impl AudioPlayer {
 
         if let Some(p) = self.current.as_ref().filter(|p| p.url == url) {
             if let Some(d) = p.duration {
-                let _ = p.sink.try_seek(d.mul_f32(fraction));
+                p.position.lock().unwrap_or_else(|e| e.into_inner()).seek = Some(d.mul_f32(fraction));
             }
         }
     }
@@ -568,13 +583,27 @@ impl AudioPlayer {
         self.remembered
     }
 
+    /// Changing the mixer explicitly overrides individual players, including
+    /// those drawn earlier in the chat and the track currently playing.
+    pub fn mix_media(&mut self, level: f32) {
+        self.players.get_mut().clear();
+        let level = level.clamp(0.0, 1.0);
+        self.remembered = MediaVolume {
+            level: if level > 0.0 { level } else { self.remembered.level },
+            muted: level <= 0.0,
+        };
+        if let Some(p) = &self.current {
+            p.sink.set_volume(self.remembered.gain());
+        }
+    }
+
     /// Mute or unmute the player for `url` (only that one).
     pub fn toggle_mute(&mut self, url: &str) {
         let mut v = self.volume(url);
-        v.muted = !v.muted;
+        v.muted = !v.silent();
         // Unmuted at the bottom of the slider: back up, or nothing would play.
         if !v.muted && v.level <= 0.0 {
-            v.level = 1.0;
+            v.level = if self.remembered.level > 0.0 { self.remembered.level } else { 1.0 };
         }
         self.set_player_volume(url, v);
     }
@@ -602,22 +631,10 @@ impl AudioPlayer {
 
     /// Keep a soundboard sound's sender so muting them stops it immediately.
     pub fn play_user_effect(&mut self, bytes: Arc<[u8]>, volume: f32, user: Option<u64>) {
-        if self.output.is_none() {
-            match open_sink(self.output_device.as_deref()) {
-                Ok(mut out) => {
-                    out.log_on_drop(false);
-                    self.output = Some(out);
-                }
-                Err(e) => {
-                    log::warn!("soundboard: no audio output: {e}");
-                    return;
-                }
-            }
-        }
-        let Some(output) = self.output.as_ref() else { return };
+        let Some(output) = self.open_output() else { return };
         match open(bytes.clone()) {
             Ok(source) => {
-                let sink = Sink::connect_new(output.mixer());
+                let sink = Sink::connect_new(&output);
                 sink.set_volume(volume.clamp(0.0, 2.0));
                 sink.append(source);
                 self.effects.push((user, sink));
@@ -675,37 +692,11 @@ impl AudioPlayer {
         self.cue_sounds.insert(cue.asset().0, bytes);
     }
 
-    fn open_output(&mut self) -> Option<&MixerDeviceSink> {
-        // Follow OS default output device changes even while a call holds the sink open.
-        if self.output_device.is_none() && self.output.is_some() && self.default_output_changed() {
-            log::info!("audio: default output device changed; reopening sink");
-            self.output = None;
-            self.ring = None;
-        }
-        if self.output.is_none() {
-            match open_sink(self.output_device.as_deref()) {
-                Ok(mut out) => {
-                    out.log_on_drop(false);
-                    self.output = Some(out);
-                    self.default_output_id = current_default_output_id();
-                    self.default_output_checked = Some(Instant::now());
-                }
-                Err(e) => {
-                    log::warn!("voice cue: no audio output: {e}");
-                    return None;
-                }
-            }
-        }
-        self.output.as_ref()
-    }
-
-    fn default_output_changed(&mut self) -> bool {
-        if self.default_output_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
-            return false;
-        }
-        self.default_output_checked = Some(Instant::now());
-        let now = current_default_output_id();
-        now.is_some() && now != self.default_output_id
+    fn open_output(&mut self) -> Option<rodio::mixer::Mixer> {
+        let output = self.output.get_or_insert_with(output::Output::default);
+        output.set_device(self.output_device.clone());
+        output.refresh();
+        output.available().then(|| output.mixer.clone())
     }
 
     /// Play one of Discord's sounds on the system's default speakers. Independent of the
@@ -718,10 +709,46 @@ impl AudioPlayer {
         }
         let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
         let Some(output) = self.open_output() else { return };
-        let sink = Sink::connect_new(output.mixer());
+        let sink = Sink::connect_new(&output);
         sink.set_volume(cue.gain(volume));
         sink.append(decoder);
         self.effects.push((None, sink));
+    }
+
+    /// A message sound of your own: its first ten seconds, in place of the
+    /// one still playing. `volume`: as it should be heard.
+    pub fn own_sound(&mut self, bytes: Arc<[u8]>, volume: f32) {
+        if volume <= 0.0 {
+            return;
+        }
+        let Ok(source) = open(bytes) else { return };
+        let Some(output) = self.open_output() else { return };
+        let sink = Sink::connect_new(&output);
+        sink.set_volume(volume);
+        sink.append(source.take_duration(Duration::from_secs(10)));
+        if let Some(i) = self.effects.iter().position(|(user, _)| *user == Some(OWN_SOUND)) {
+            self.effects.remove(i).1.stop();
+        }
+        self.effects.push((Some(OWN_SOUND), sink));
+    }
+
+    /// A spoken line, after the ones still being said: left out when enough of
+    /// them wait already.
+    pub fn say(&mut self, wav: Arc<[u8]>, volume: f32) {
+        let volume = volume.clamp(0.0, 2.0);
+        let Ok(source) = open(wav) else { return };
+        if let Some((_, sink)) = self.effects.iter().find(|(user, sink)| *user == Some(SPOKEN) && !sink.empty()) {
+            sink.set_volume(volume);
+            if sink.len() <= crate::narrator::WAITING {
+                sink.append(source);
+            }
+            return;
+        }
+        let Some(output) = self.open_output() else { return };
+        let sink = Sink::connect_new(&output);
+        sink.set_volume(volume);
+        sink.append(source);
+        self.effects.push((Some(SPOKEN), sink));
     }
 
     /// The looping call sound that should be playing now (`None`: silence). Cheap to call
@@ -741,7 +768,7 @@ impl AudioPlayer {
         let Some(cue) = cue else { return };
         let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
         let Some(output) = self.open_output() else { return };
-        let sink = Sink::connect_new(output.mixer());
+        let sink = Sink::connect_new(&output);
         sink.set_volume(cue.gain(volume));
         sink.append(decoder.repeat_infinite());
         self.ring = Some((cue, sink));
@@ -757,9 +784,10 @@ impl AudioPlayer {
         self.effects.retain(|(_, s)| !s.empty());
         let playing = self.current.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
         let busy = others || playing || self.ring.is_some() || !self.effects.is_empty() || self.waiting_for.is_some();
-        if self.output.is_none() || busy {
+        let output = self.output.as_mut()?;
+        if busy {
             self.quiet_since = None;
-            return None;
+            return Some(output.refresh());
         }
         let quiet = self.quiet_since.get_or_insert_with(Instant::now).elapsed();
         if quiet < OUTPUT_IDLE {
@@ -767,7 +795,8 @@ impl AudioPlayer {
         }
         if let Some(p) = self.current.take_if(|p| !p.sink.empty()) {
             // Paused: parked here, and played on from here (see `start`).
-            self.parked = Some((p.url, p.sink.get_pos(), p.duration));
+            let at = p.position();
+            self.parked = Some((p.url, at, p.duration));
         }
         self.output = None;
         self.ring = None;
@@ -775,31 +804,6 @@ impl AudioPlayer {
         log::info!("audio: quiet for {} s, speakers closed", OUTPUT_IDLE.as_secs());
         None
     }
-}
-
-/// Open the chosen speaker device when available, falling back to the system default.
-fn current_default_output_id() -> Option<String> {
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
-    rodio::cpal::default_host().default_output_device().and_then(|d| d.id().ok()).map(|id| id.to_string())
-}
-
-fn open_sink(wanted: Option<&str>) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
-    if let Some(id) = wanted {
-        if let Ok(dev_id) = id.parse::<rodio::cpal::DeviceId>() {
-            if let Some(device) = rodio::cpal::default_host()
-                .device_by_id(&dev_id)
-                .filter(|d| d.supports_output())
-            {
-                if let Ok(builder) = DeviceSinkBuilder::from_device(device) {
-                    if let Ok(sink) = builder.open_sink_or_fallback() {
-                        return Ok(sink);
-                    }
-                }
-            }
-        }
-    }
-    DeviceSinkBuilder::open_default_sink()
 }
 
 /// The longest a sound sent through the mic can be: Discord's soundboard
@@ -992,6 +996,18 @@ mod tests {
     }
 
     #[test]
+    fn mixer_reaches_existing_players_and_keeps_the_last_audible_level() {
+        let mut audio = AudioPlayer::default();
+        audio.set_level("one", 0.7);
+        audio.toggle_mute("two");
+        audio.mix_media(0.4);
+        assert_eq!(audio.volume("one"), MediaVolume { level: 0.4, muted: false });
+        assert_eq!(audio.volume("two"), audio.volume("three"));
+        audio.mix_media(0.0);
+        assert_eq!(audio.volume("one"), MediaVolume { level: 0.4, muted: true });
+    }
+
+    #[test]
     fn each_player_keeps_its_own_volume() {
         let mut a = AudioPlayer::with_volume(MediaVolume { level: 0.8, muted: false });
         // Muting one of a message's files leaves the others as they were.
@@ -1008,6 +1024,8 @@ mod tests {
         a.set_level("two.mp3", 0.0);
         assert!(a.volume("two.mp3").silent());
         assert_eq!(a.remembered, MediaVolume { level: 0.5, muted: true });
+        a.toggle_mute("two.mp3");
+        assert_eq!(a.volume("two.mp3"), MediaVolume { level: 0.5, muted: false });
         // Discord's curve: half way up is about 14 % of full volume.
         assert!((MediaVolume { level: 0.5, muted: false }.gain() - 0.1436).abs() < 0.001);
     }

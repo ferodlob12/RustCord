@@ -146,7 +146,11 @@ pub const OPENGL: &str = "--opengl";
 /// it is passed [`REPLACE_RUNNING`], and `more`.
 pub fn start_successor(exe: std::path::PathBuf, more: &[&str]) -> std::io::Result<()> {
     // (A restart isn't a sign-in: the new window doesn't start in the tray.)
-    let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != crate::autostart::START_MINIMIZED && a != REPLACE_RUNNING && !more.contains(&a.as_str())).collect();
+    // (Nor is it for the link this one was started with, whose words count for nothing.)
+    let given: Vec<String> = if crate::deep_links::of_this_launch().is_some() { Vec::new() } else { std::env::args().skip(1).collect() };
+    // (Safe Mode is for one start, unless it's asked for again.)
+    let gone = [crate::autostart::START_MINIMIZED, REPLACE_RUNNING, crate::safe_mode::FLAG];
+    let mut args: Vec<String> = given.into_iter().filter(|a| !gone.contains(&a.as_str()) && !more.contains(&a.as_str())).collect();
     // On Windows the new RustCord would otherwise ask this one to show its
     // window and end (see `main`).
     if cfg!(windows) {
@@ -169,7 +173,7 @@ pub fn start_successor(exe: std::path::PathBuf, more: &[&str]) -> std::io::Resul
 pub fn single_instance() -> bool {
     !cfg!(debug_assertions)
         && std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none()
-        && !std::env::args().any(|a| a == "--demo")
+        && !crate::deep_links::flag("--demo")
 }
 
 /// Where the system keeps saved logins (the `keyring` crate's store), as the
@@ -209,6 +213,9 @@ pub struct ThemeExtra {
     pub local: Option<Vec<crate::theme_files::LocalTheme>>,
     pub drawn: u64,
     pub focused: bool,
+    /// Last seen modification time of the active local CSS theme file (for hot-reload).
+    pub local_mtime: Option<std::time::SystemTime>,
+    pub local_checked: Option<std::time::Instant>,
 }
 
 /// A place in the app, for back / forward.
@@ -365,6 +372,8 @@ pub struct RustCord {
     pub settings_tab: SettingsTab,
     pub shortcuts_open: bool,
     pub toasts: crate::ui::toast::Toasts,
+    /// RustCord had the keyboard last frame.
+    was_focused: bool,
 
     pub config_dir: Option<std::path::PathBuf>,
     /// Most recently used emoji first.
@@ -423,6 +432,13 @@ pub struct RustCord {
     pub friends_search: String,
     /// A friend row's ⋮ menu: (user, where, frame it opened, confirming removal).
     pub friend_menu: Option<(Id, Pos2, u64, bool)>,
+    /// Battery Saver last asked about the battery.
+    pub battery_checked: Option<Instant>,
+    /// The friends list's own menu (its order, filter and your labels):
+    /// where, and the frame it opened.
+    pub friend_list_menu: Option<(Pos2, u64)>,
+    pub friend_filter: crate::ui::friend_list_tools::FriendFilter,
+    pub new_friend_label: Option<crate::ui::friend_list_tools::NewLabel>,
     /// Right-click menu of a DM in the list: (channel, where, frame it opened).
     pub dm_menu: Option<(Id, Pos2, u64)>,
     /// "Looking for accounts you've blocked or ignored?" still showing.
@@ -493,6 +509,7 @@ pub struct RustCord {
     pub stranger_confirm: Option<Id>,
     /// The "Add / Change Friend Nickname" dialog, while it is up.
     pub friend_nickname: Option<crate::ui::friend_nickname::FriendNickname>,
+    pub person_look: Option<crate::ui::person_look::LookDialog>,
     /// PinDMs: a group's menu and dialog.
     pub pin_dms: crate::ui::pin_dms::PinDms,
     /// A voice channel's "Set a channel status" dialog, while it is up.
@@ -621,6 +638,10 @@ pub struct RustCord {
     pub tag_adopt: Option<crate::ui::tag_adopt::TagAdopt>,
     /// Open sticker popout (a sticker in a message was clicked).
     pub sticker_popout: Option<crate::features::StickerPopout>,
+    /// "Notification Sound…" of a person, channel or server.
+    pub sound_dialog: Option<crate::ui::notify_sounds::SoundDialog>,
+    /// The last few of your own message sounds, read from their files.
+    pub sound_files: Vec<(String, std::sync::Arc<[u8]>)>,
     /// An emoji's popout (clicked in a message).
     pub emoji_popout: Option<crate::ui::emoji_popout::EmojiPopout>,
     /// Server name dropdown: (server, frame it opened).
@@ -649,6 +670,8 @@ pub struct RustCord {
     /// Invites in messages: their cards' lookups, clicked invite links and
     /// the invite window.
     pub invites: crate::invites::Invites,
+    /// Gift links in messages: their cards' lookups, claims and the gift window.
+    pub gifts: crate::gifts::Gifts,
     /// Discover (Discord's server discovery) while it's open.
     pub discover: Option<crate::ui::discover::Discover>,
     /// Discover's server lists and the server being previewed from it.
@@ -765,6 +788,8 @@ pub struct RustCord {
     pub team_messages: crate::team_message::Mailbox,
     pub team_test: Option<String>,
     pub team_desk: crate::team_message::send::Desk,
+    /// The settings backup "Restore these settings?" asks about.
+    pub restoring: Option<crate::backup::Backup>,
     /// Your Nitro client theme's colours (from the account settings).
     pub client_theme: crate::features::AccountTheme,
     /// Settings → Account: a username / email / password change in progress.
@@ -774,7 +799,7 @@ pub struct RustCord {
     /// Your Discord settings (settings-proto), for Settings to read and change.
     pub account_proto: discord::settings_proto::RawSettings,
     /// The main window (0 until it exists), and what its taskbar badge shows.
-    hwnd: isize,
+    pub(crate) hwnd: isize,
     badge: crate::tray::Badge,
     badge_at: Option<Instant>,
     /// The window had a taskbar button when the badge was last looked at.
@@ -817,6 +842,8 @@ pub struct RustCord {
     pub updater: Option<crate::updater::Updater>,
     /// Discord's "Briefly leave voice?" before restarting into an update.
     pub update_confirm: bool,
+    /// Settings → About's question before going back a version.
+    pub update_back: bool,
     /// The version "Check for Updates" found that you said no to.
     pub update_declined: Option<String>,
     /// The version "Update Now" is fetching: RustCord restarts into it.
@@ -844,6 +871,10 @@ pub struct RustCord {
     pub perf: Perf,
     /// Settings → Performance → Process Viewer: what it has sampled.
     pub process_viewer: crate::ui::process_viewer::ProcessViewer,
+    /// Says who joins and leaves the call (Rencord's VcNarrator).
+    pub narrator: crate::narrator::Narrator,
+    /// The game that was in front last, and its program's file name (Game Mode).
+    game_front: Option<(isize, Option<String>)>,
     /// Settings → Experimental → Request Log's window.
     pub request_log: crate::ui::request_log::RequestLog,
     /// Settings → Experimental → Spam Warnings: the cards showing.
@@ -859,6 +890,11 @@ pub struct RustCord {
     usrbg_failed: bool,
     /// "Leaving RustCord": a link to a non-Discord site, waiting for an answer.
     pub leaving: Option<crate::ui::leaving::Leaving>,
+    /// Whether the system still opens `discord://` links in RustCord was
+    /// looked at, and who opened them before, once that is known.
+    links_checked: bool,
+    pub eggs: crate::ui::easter_eggs::Eggs,
+    links_before: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// FakeNitro's "Hold on!": a message or edit waiting for an answer.
     pub fake_nitro_ask: Option<crate::ui::fake_nitro::Ask>,
     /// FakeNitro: an animated sticker being made into a GIF to send.
@@ -881,6 +917,10 @@ pub struct RustCord {
     pub search_filters: Option<crate::ui::search::SearchFilters>,
     /// Confirmation before logging out (`Some(None)` = current account, `Some(Some(id))` = another).
     pub logout_confirm: Option<Option<Id>>,
+    /// The server or DM the search box and its results belong to, and the
+    /// searches left behind in others: each comes back with its place.
+    pub search_at: Option<Id>,
+    pub searches_left: Vec<crate::ui::search::SearchLeft>,
     pub profiles: HashMap<(Id, Option<Id>), Result<discord::model::UserProfile, String>>,
     /// [`Self::profiles`] in the order they came, for [`PROFILES_KEPT`].
     profile_order: std::collections::VecDeque<(Id, Option<Id>)>,
@@ -978,13 +1018,18 @@ impl RustCord {
         crate::spellcheck::install(&cc.egui_ctx);
 
         let config_dir = crate::paths::config_dir();
-        let rencord = Rencord::load(config_dir.as_ref().map(|d| d.join("rencord.json")));
+        let mut rencord = Rencord::load_as(config_dir.as_ref().map(|d| d.join("rencord.json")), crate::safe_mode::on());
+        if crate::safe_mode::on() {
+            // (The theme and QuickCSS stay saved, see `Rencord::save`.)
+            rencord.pause_theme();
+        }
         let frequent = crate::features::load_frequent(config_dir.as_deref());
         let blocked_notice = !config_dir.as_ref().is_some_and(|d| d.join("blocked-notice-dismissed").exists());
         let expanded_folders = crate::features::load_open_folders(config_dir.as_deref());
         let prefs = crate::features::load_prefs(config_dir.as_deref());
         let last_call = if demo { None } else { crate::ui::voice_notice::load(config_dir.as_deref()) };
         crate::emoji::set_skin_tone(prefs.skin_tone);
+        crate::emoji::set_style(prefs.emoji_style);
         crate::features::apply_zoom(&cc.egui_ctx, prefs.zoom);
         crate::features::own_zoom_keys(&cc.egui_ctx);
         crate::features::apply_prefs(&prefs);
@@ -993,6 +1038,9 @@ impl RustCord {
         }
         if !demo {
             crate::desktop_icon::at_start(prefs.app_icon.spec());
+        }
+        if prefs.home_shows_icon {
+            crate::ui::home_button::show_icon(&cc.egui_ctx, Some(prefs.app_icon.spec()));
         }
         // Kept from the last run, like Discord's MediaEngineStore.
         let (self_mute, self_deaf) = (prefs.self_mute, prefs.self_deaf);
@@ -1110,6 +1158,10 @@ impl RustCord {
             friends_tab: Default::default(),
             friends_search: String::new(),
             friend_menu: None,
+            battery_checked: None,
+            friend_list_menu: None,
+            friend_filter: Default::default(),
+            new_friend_label: None,
             dm_menu: None,
             blocked_notice,
             expanded_folders,
@@ -1142,6 +1194,7 @@ impl RustCord {
             pin_confirm: None,
             stranger_confirm: None,
             friend_nickname: None,
+            person_look: None,
             pin_dms: Default::default(),
             voice_status: None,
             relationship_busy: Default::default(),
@@ -1170,6 +1223,8 @@ impl RustCord {
             search_sort: Default::default(),
             search_filters: None,
             logout_confirm: None,
+            search_at: None,
+            searches_left: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_current: None,
@@ -1210,6 +1265,8 @@ impl RustCord {
             tag_popout: None,
             tag_adopt: None,
             sticker_popout: None,
+            sound_dialog: None,
+            sound_files: Vec::new(),
             emoji_popout: None,
             server_menu: None,
             moderation: Default::default(),
@@ -1223,6 +1280,7 @@ impl RustCord {
             add_server: None,
             open_when_joined: None,
             invites,
+            gifts: Default::default(),
             discover: None,
             discovery: Default::default(),
             gateway_session: None,
@@ -1282,6 +1340,8 @@ impl RustCord {
             hover_prefetch: None,
             perf: Perf { on: std::env::var("RUSTCORD_PERF").is_ok(), ..Default::default() },
             process_viewer: Default::default(),
+            game_front: None,
+            narrator: Default::default(),
             request_log: Default::default(),
             spam_warnings: Default::default(),
             voice_warning: Default::default(),
@@ -1290,6 +1350,9 @@ impl RustCord {
             usrbg_loading: false,
             usrbg_failed: false,
             leaving: None,
+            links_checked: false,
+            eggs: Default::default(),
+            links_before: None,
             fake_nitro_ask: None,
             fake_nitro_gif: None,
             voice_messages: Default::default(),
@@ -1305,6 +1368,7 @@ impl RustCord {
             team_messages,
             team_test: None,
             team_desk: Default::default(),
+            restoring: None,
             client_theme: Default::default(),
             account_proto: Default::default(),
             account_edit: Default::default(),
@@ -1334,10 +1398,12 @@ impl RustCord {
             server_settings_shown: false,
             updater,
             update_confirm: false,
+            update_back: false,
             update_declined: None,
             updating: None,
             corners_rounded: false,
             backdrop_asked: None,
+            was_focused: false,
             backdrop_checked: None,
             see_through: false,
             native_frame,
@@ -1361,6 +1427,7 @@ impl RustCord {
 
         crate::ui::sidebar::keep_selections(&app.ctx, &app.last_channel);
         app.restore_theme();
+        app.apply_audio_plugins();
         // The Spotify controller was an experiment before it became the
         // SpotifyControls plugin: whoever had it on keeps it.
         if app.prefs.experiments.spotify_player {
@@ -1646,6 +1713,51 @@ impl RustCord {
         self.window_hidden = false;
     }
 
+    /// Follow the `discord://` link a browser handed over, if one waits (see
+    /// `deep_links`): as the account loads, and later as the window comes to
+    /// the front for it.
+    fn follow_left_link(&mut self) {
+        // (The first time the account has loaded: another app may have taken
+        // the links since, Discord's own does each time it starts.)
+        if self.prefs.discord_links && !std::mem::replace(&mut self.links_checked, true) && !self.demo && std::env::var_os("RUSTCORD_KEEP_OTHERS").is_none() && self.screen == Screen::Main {
+            let mut before = self.prefs.discord_links_before.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.links_before = Some(rx);
+            let _ = std::thread::Builder::new().name("links".into()).spawn(move || {
+                crate::deep_links::set(true, &mut before);
+                let _ = tx.send(before);
+            });
+        }
+        if let Some(before) = self.links_before.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.links_before = None;
+            if self.prefs.discord_links_before != before {
+                self.prefs.discord_links_before = before;
+                self.save_prefs();
+            }
+        }
+        // (Signed out it waits for the login, for a minute.)
+        if self.screen != Screen::Main || self.store.me_id().is_none() {
+            return;
+        }
+        let Some(link) = crate::deep_links::take() else { return };
+        log::info!("links: following a discord:// link");
+        let ctx = self.ctx.clone();
+        self.close_settings(&ctx);
+        if !self.open_in_app(&link, None) {
+            self.toast(crate::i18n::tr("RustCord can't open this link."), true);
+        }
+    }
+
+    /// Settings → System → "Open Discord Links in RustCord".
+    pub(crate) fn set_discord_links(&mut self, on: bool) {
+        if crate::deep_links::set(on, &mut self.prefs.discord_links_before) {
+            self.prefs.discord_links = on;
+        } else {
+            self.toast(crate::i18n::tr("Your system didn't accept the change."), true);
+        }
+        self.save_prefs();
+    }
+
     /// "Use Windows' Title Bar": Windows' own title bar and frame, or
     /// RustCord's (frameless) one. Applies at once.
     pub fn set_windows_title_bar(&mut self, ctx: &egui::Context, on: bool) {
@@ -1800,8 +1912,13 @@ impl RustCord {
     /// new version. A test window's stays a test window (`RUSTCORD_KEEP_OTHERS`
     /// is passed on): it leaves the other RustCords and their settings alone.
     pub fn restart(&mut self, ctx: &egui::Context) {
+        self.restart_with(ctx, &[]);
+    }
+
+    /// [`Self::restart`] with more words for the new one.
+    pub fn restart_with(&mut self, ctx: &egui::Context, more: &[&str]) {
         if let Some(exe) = self.updater.as_ref().and_then(|u| u.exe()).or_else(|| std::env::current_exe().ok()) {
-            match start_successor(exe, &[]) {
+            match start_successor(exe, more) {
                 Ok(()) => {
                     log::info!("tray: restarting");
                     self.quit(ctx);
@@ -1921,7 +2038,7 @@ impl RustCord {
         self.christmas = false;
         self.whats_new = false;
         self.badges_view = None;
-        self.search = None;
+        self.forget_searches();
         self.share_picker = None;
         self.channel_drag = None;
         self.member_drag = None;
@@ -2115,6 +2232,7 @@ impl RustCord {
         // (A status change's answer goes with the session that asked.)
         self.status_undo = None;
         self.translator.online_for(None);
+        self.translator.conversation.leave();
         self.store = Store::default();
         self.chat_cache.take();
         self.registry.clear();
@@ -2148,6 +2266,9 @@ impl RustCord {
         // (A join Discord stopped was this account's, and so was the rest.)
         self.invites.stopped_at = None;
         self.risky = None;
+        // (What you claimed, too; the open messages' gifts are read again.)
+        self.gifts.forget();
+        self.invites.dirty = true;
         // (Its answer, if one was on its way, is dropped with the session.)
         self.usrbg_loading = false;
         // Scans asked for, and filters read, for the account that left.
@@ -2337,6 +2458,8 @@ impl RustCord {
             Event::AddServer { request, result, captcha, code } => self.add_server_done(request, result, captcha, code),
             Event::InviteApplication { key, invite } => self.invite_application(&key, &invite),
             Event::InviteLookedUp { key, answer } => self.invite_looked_up(key, answer),
+            Event::GiftLookedUp { code, answer } => self.gifts.answered(&code, &answer, Instant::now()),
+            Event::GiftClaimed { code, result } => self.gift_claimed(&code, result),
             Event::SpotifyPlayer(result) => self.spotify_player_answer(result),
             Event::SpotifyMyPlaylists(result) => self.spotify_playlists_answer(result),
             Event::SpotifyFailed(e) => {
@@ -2446,6 +2569,9 @@ impl RustCord {
                     let listed: Vec<(Id, Id)> = result.as_ref().map(|(_, list)| list.iter().map(|m| (m.channel_id, m.id)).collect()).unwrap_or_default();
                     self.search = Some((query, Some(result)));
                     self.ask_listed_scans(&listed);
+                } else {
+                    // Its server or DM was left while it was on its way.
+                    self.search_result_left(query, &filters, result);
                 }
             }
             Event::Info(text) => self.toast(text, false),
@@ -2708,6 +2834,7 @@ impl RustCord {
             Event::ThemeImports { quick, generation, css, failed } => self.theme_imports_fetched(quick, generation, css, failed),
             Event::Wallpaper { url, backdrop, result } => self.wallpaper_fetched(url, backdrop, result),
             Event::Usrbg { result } => self.usrbg_finished(result),
+            Event::DomainChecked { host, harmful } => self.site_checked(&host, harmful),
             Event::DetectablesSaved(result) => {
                 if let Ok(games) = result {
                     log::info!("games: Discord's list has {games} games for this system");
@@ -2772,6 +2899,11 @@ impl RustCord {
 
     fn handle_dispatch(&mut self, name: &str, d: Value) {
         match name {
+            "PRESENCE_UPDATE" | "GUILD_MEMBER_UPDATE" | "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => self.history_event(&d["user"]),
+            "MESSAGE_CREATE" => self.history_event(&d["author"]),
+            _ => {}
+        }
+        match name {
             "READY" => {
                 self.social_loading();
                 self.gateway_session = d["session_id"].as_str().map(String::from);
@@ -2810,6 +2942,7 @@ impl RustCord {
                     self.store.relationships.len()
                 );
                 self.rencord.set_me(self.store.me_id());
+                self.history_contacts(true);
                 // Rich Presence: who games talk to, Discord's "share my activity"
                 // setting, and (after a fresh session) the games' activities again.
                 self.serve_rpc();
@@ -2832,6 +2965,7 @@ impl RustCord {
                     self.backend.send(Command::SubscribeGuild(guild));
                 }
                 self.dev_view_after_ready();
+                self.follow_left_link();
                 self.warm_up();
                 self.voice_after_ready();
                 // Your own card (account menu, popouts) opens complete.
@@ -2896,7 +3030,9 @@ impl RustCord {
                 if let Some(g) = Id::from_value(&d["id"]) {
                     self.store.channel_info_asked.remove(&g);
                 }
-                self.store.upsert_guild(&d);
+                if let Some(id) = self.store.upsert_guild(&d) {
+                    self.apply_new_guild_settings(id);
+                }
                 self.social_check();
             }
             "GUILD_DELETE" => {
@@ -2925,6 +3061,7 @@ impl RustCord {
                 } else {
                     self.store.upsert_channel(&d);
                 }
+                if d["guild_id"].is_null() { self.history_contacts(false); }
                 if d["type"].as_u64() == Some(u64::from(discord::model::channel_kind::GROUP_DM)) {
                     self.social_check();
                 }
@@ -2955,6 +3092,7 @@ impl RustCord {
                     self.remove_channel_and_navigate(id, Id::from_value(&d["parent_id"]));
                 }
                 if name == "CHANNEL_DELETE" {
+                    if d["guild_id"].is_null() { self.history_contacts(false); }
                     self.social_check();
                 }
             }
@@ -3234,6 +3372,7 @@ impl RustCord {
             }
             "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {
                 self.store.relationship_add(&d);
+                self.history_contacts(false);
                 self.voice_warning_watch();
                 self.social_check();
             }
@@ -3249,6 +3388,7 @@ impl RustCord {
             }
             "RELATIONSHIP_REMOVE" => {
                 self.store.relationship_remove(&d);
+                self.history_contacts(false);
                 self.voice_warning_watch();
                 self.social_check();
             }
@@ -3302,6 +3442,7 @@ impl RustCord {
                     self.delete_message_locally(channel, id);
                 }
             }
+            "GIFT_CODE_UPDATE" => self.gifts.updated(&d),
             // Saved (or removed) here, in another app or on another device.
             "SAVED_MESSAGE_CREATE" => {
                 if let Some(s) = crate::saved::SavedMessage::parse(&d) {
@@ -3492,6 +3633,7 @@ impl RustCord {
         }
         let changed = self.current_channel != channel;
         self.current_channel = channel;
+        self.search_follow(channel);
         if let Some(c) = channel {
             // What is already loaded there is asked about now (as Discord web
             // does on opening a channel).
@@ -4267,7 +4409,12 @@ impl RustCord {
     fn hibernation_tick(&mut self, ctx: &egui::Context) {
         let minimized = (self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true))) && self.call_popout.is_none();
         let game = self.overlay.foreground_game();
-        let mode = if self.screen == Screen::Main { self.prefs.game_mode } else { GameMode::Off };
+        // Which game it is, for a choice of its own: looked up when it comes to the front.
+        if let Some(front) = game.filter(|g| self.game_front.as_ref().is_none_or(|(of, _)| of != g)) {
+            self.game_front = Some((front, self.overlay_saw(front)));
+        }
+        let exe = self.game_front.as_ref().and_then(|(_, exe)| exe.as_deref());
+        let mode = if self.screen == Screen::Main { crate::hibernate::mode_for(exe, &self.prefs.game_modes, self.prefs.game_mode) } else { GameMode::Off };
         let now = crate::hibernate::Now { mode, tray: self.prefs.tray_saves_memory, minimized, game };
         let outcome = self.hibernate.update(now, |game| self.overlay.game_running(game), Instant::now());
         let away = outcome.view != View::Full;
@@ -4938,6 +5085,21 @@ impl RustCord {
         self.backend.send(Command::Send(out));
     }
 
+    /// Battery Saver: High Performance Mode's savings while the PC runs on
+    /// its battery.
+    pub fn battery_tick(&mut self) {
+        let wanted = self.prefs.battery_saver;
+        if !wanted && !crate::battery::saving() || self.battery_checked.is_some_and(|at| at.elapsed() < crate::battery::EVERY) {
+            return;
+        }
+        self.battery_checked = Some(Instant::now());
+        if crate::battery::set_saving(wanted && crate::battery::power() == crate::battery::Power::OnBattery) {
+            crate::features::apply_prefs(&self.prefs);
+            self.apply_discord_settings();
+            self.ctx.request_repaint();
+        }
+    }
+
     pub fn maybe_send_typing(&mut self, channel: Id) {
         self.typing_signal.typed(channel, Instant::now());
     }
@@ -5255,6 +5417,8 @@ impl RustCord {
             _ => match std::fs::read(path) {
                 Ok(bytes) => {
                     self.theme_css = String::from_utf8_lossy(&bytes).into_owned();
+                    self.theme_extra.local_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                    self.theme_extra.local_checked = Some(std::time::Instant::now());
                     self.theme_status = crate::i18n::trf("Loaded {path}", &[("path", &path)]);
                     if !rencord::theme::extract_imports(&self.theme_css).is_empty() {
                         self.backend.send(Command::FetchThemeImports { quick: false, generation: self.theme_extra.generation, css: self.theme_css.clone() });
@@ -5298,6 +5462,8 @@ impl RustCord {
         self.theme_css.clear();
         self.theme_extra.generation += 1;
         self.theme_extra.imports.clear();
+        self.theme_extra.local_mtime = None;
+        self.theme_extra.local_checked = None;
         self.theme_input.clear();
         self.theme_status = crate::i18n::tr("Using the default theme.").into();
         self.apply_theme();
@@ -5319,6 +5485,27 @@ impl RustCord {
                 self.load_theme_source(copied.to_string_lossy().into_owned());
             }
             Err(e) => self.theme_status = crate::i18n::trf("Couldn't add {file}: {e}", &[("file", &path.display()), ("e", &e)]),
+        }
+    }
+
+    /// Check active local CSS theme file for changes and hot-reload automatically.
+    fn theme_hot_reload_tick(&mut self, ctx: &egui::Context) {
+        let active = ctx.input(|i| i.focused) || (self.settings_open && self.settings_tab == SettingsTab::Themes);
+        if !active {
+            return;
+        }
+        let Some(src) = self.rencord.theme.source.clone() else { return };
+        if src.starts_with("http://") || src.starts_with("https://") {
+            return;
+        }
+        if self.theme_extra.local_checked.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) {
+            return;
+        }
+        self.theme_extra.local_checked = Some(Instant::now());
+        let Ok(mtime) = std::fs::metadata(&src).and_then(|m| m.modified()) else { return };
+        if self.theme_extra.local_mtime.is_some_and(|prev| prev != mtime) {
+            self.load_theme_file(&src);
+            self.toast(crate::i18n::tr("Theme reloaded"), false);
         }
     }
 
@@ -5375,6 +5562,7 @@ impl RustCord {
                 Some(c) => c.strip_prefix("preset:").and_then(|id| id.parse().ok()).and_then(crate::style::gradient_preset),
                 None => account_preset,
             };
+            let own_colors = self.prefs.theme_color.as_deref() == Some(crate::ui::own_look::CHOICE) && !crate::safe_mode::on();
             let colors: Vec<egui::Color32> = self.client_theme.colors.iter().filter_map(|c| crate::style::parse_hex(c)).collect();
             if let Some(p) = preset {
                 // Light presets use Discord's light theme.
@@ -5383,6 +5571,13 @@ impl RustCord {
             } else if self.prefs.theme_color.as_deref() == Some(crate::rgb::CHOICE) {
                 let phase = self.rgb.phase();
                 self.theme = self.theme.clone().with_turning_theme(&crate::rgb::gradient(phase), crate::rgb::accent(phase), crate::rgb::ANGLE, crate::rgb::BASE_MIX);
+            } else if own_colors {
+                let own = &self.prefs.own_colors;
+                let colors = own.at(self.rgb.phase());
+                self.theme = match colors.first() {
+                    Some(lead) if own.moves => self.theme.clone().with_turning_theme(&colors, *lead, own.angle, own.base_mix()),
+                    _ => self.theme.clone().with_client_theme(&colors, own.angle, own.base_mix()),
+                };
             } else if self.prefs.theme_color.is_none() && !colors.is_empty() {
                 // (Without a base mix in the settings: 85, what Discord gives this theme.)
                 self.theme = self.theme.clone().with_client_theme(&colors, self.client_theme.angle, self.client_theme.base_mix.unwrap_or(85.0));
@@ -5401,8 +5596,34 @@ impl RustCord {
             }
             self.theme_report = Some(report);
         }
-        let (wallpaper, backdrop) = self.theme_report.as_ref().map_or((None, Default::default()), |r| (r.wallpaper.clone(), r.backdrop));
+        let own = self.prefs.background.as_ref().filter(|_| !crate::safe_mode::on()).map(|b| (Some(b.source()), b.backdrop()));
+        let local_theme_wall = self.rencord.theme.source.as_deref()
+            .filter(|s| !s.starts_with("http://") && !s.starts_with("https://"))
+            .filter(|_| self.theme_report.as_ref().is_none_or(|r| r.wallpaper.is_none()))
+            .and_then(|src| {
+                let raw = rencord::theme::local_wallpaper(&css)?;
+                let resolved = crate::theme_files::resolve_local_wallpaper(std::path::Path::new(src), &raw)?;
+                Some(format!("{}{}", crate::theme_files::LOCAL_WALLPAPER_SCHEME, resolved.to_string_lossy()))
+            });
+        let theirs = self.theme_report.as_ref()
+            .and_then(|r| {
+                let url = r.wallpaper.clone().or_else(|| local_theme_wall.clone())?;
+                Some((Some(url), r.backdrop))
+            });
+        let (wallpaper, mut backdrop) = theirs.or(own).unwrap_or_default();
+        if wallpaper.is_some() {
+            let extra_blur = self.prefs.wallpaper_extra_blur.clamp(0.0, 20.0);
+            let dim = self.prefs.wallpaper_dim.clamp(0.0, 0.8);
+            backdrop.blur += extra_blur;
+            backdrop.brightness *= 1.0 - dim;
+        }
         self.sync_wallpaper(wallpaper, backdrop);
+        if self.theme_extra.wallpaper_texture.is_some() && self.prefs.chat_scrim > 0.005 {
+            let min_a = (self.prefs.chat_scrim.clamp(0.0, 0.8) * 255.0).round() as u8;
+            if let Some(g) = self.theme.theme_glass.as_mut() {
+                g.chat[3] = g.chat[3].max(min_a);
+            }
+        }
         if self.prefs.saturation < 0.995 {
             self.theme = self.theme.clone().saturated(self.prefs.saturation);
         }
@@ -5411,14 +5632,23 @@ impl RustCord {
         // see-through window's backdrop.)
         self.theme.glass = self.see_through || self.theme_extra.wallpaper_texture.is_some();
         self.sync_glass();
+        if self.theme_extra.wallpaper_texture.is_some() && self.theme.theme_glass.is_none() && self.prefs.chat_scrim > 0.005 {
+            self.theme.glass_clear = self.theme.glass_clear.min(1.0 - self.prefs.chat_scrim.clamp(0.0, 0.8));
+        }
         if self.see_through && self.own_transparency() {
             self.theme = self.theme.clone().over_anything();
         }
         if if self.prefs.contrast_sync { crate::tray::system_high_contrast() } else { self.prefs.high_contrast } {
             self.theme = self.theme.clone().high_contrast();
         }
+        if let Some([r, g, b]) = self.prefs.own_accent.filter(|_| !crate::safe_mode::on()) {
+            self.theme.accent = egui::Color32::from_rgb(r, g, b);
+        }
         if let Some(c) = self.rgb_accent() {
             self.theme.accent = c;
+        }
+        if !crate::safe_mode::on() {
+            crate::ui::theme_builder::paint_over(&mut self.theme, &self.prefs.own_parts);
         }
         self.theme.apply(&self.ctx);
         // The font it names, if any (#45).
@@ -5426,6 +5656,10 @@ impl RustCord {
         // "Use System Font": the desktop's, unless the theme names one.
         if cfg!(target_os = "linux") && self.prefs.desktop_font && fonts.text.is_empty() {
             fonts.text = vec![crate::system_fonts::DESKTOP.into()];
+        }
+        // One picked in the settings goes before a theme's.
+        if !self.prefs.own_font.is_empty() && !crate::safe_mode::on() {
+            fonts.text = vec![self.prefs.own_font.clone()];
         }
         crate::style::use_theme_fonts(&self.ctx, &fonts);
     }
@@ -5435,6 +5669,7 @@ impl RustCord {
     /// app menu).
     pub(crate) fn apply_app_icon(&self) {
         let icon = self.prefs.app_icon.spec();
+        crate::ui::home_button::show_icon(&self.ctx, self.prefs.home_shows_icon.then_some(icon));
         crate::tray::set_app_icon(self.hwnd, icon);
         if !self.demo {
             crate::desktop_icon::apply(icon);
@@ -5456,12 +5691,23 @@ impl RustCord {
     /// Each frame with RGB picked: its colours move on (only while RustCord
     /// is in front and on screen) and the theme is built again from them.
     fn rgb_tick(&mut self, ctx: &egui::Context) {
-        if self.prefs.theme_color.as_deref() != Some(crate::rgb::CHOICE) {
+        // (Your own colours, when they move, go round the same way. A CSS
+        // theme has none of them.)
+        let own = self.prefs.theme_color.as_deref() == Some(crate::ui::own_look::CHOICE) && self.prefs.own_colors.moves && self.theme_report.is_none();
+        if !own && self.prefs.theme_color.as_deref() != Some(crate::rgb::CHOICE) {
             return;
         }
         let (now, minimized) = ctx.input(|i| (i.time, i.viewport().minimized == Some(true)));
+        let before = self.rgb.phase();
         if let Some(next) = self.rgb.tick(now, crate::rgb::moves(crate::ui::animating(), minimized, self.window_hidden)) {
             ctx.request_repaint_after(next);
+        }
+        if own {
+            // (Frames come more often than the colours are due.)
+            if (self.rgb.phase() - before).abs() > 0.0 && self.rgb.due(now) {
+                self.apply_theme();
+            }
+            return;
         }
         if let Some(c) = self.rgb_accent().filter(|c| *c != self.theme.accent) {
             if self.theme_report.is_some() {
@@ -5523,13 +5769,13 @@ impl RustCord {
     fn message_alert(&mut self, guild: Option<Id>, channel: Id, author: Id, who: &str, text: &str, avatar: String, suppress_sound: bool) {
         let muted = self.store.channel_muted(channel) || guild.is_some_and(|g| self.store.guild_muted(g));
         let blocked = self.store.relationships.get(&author).is_some_and(|r| r.kind == 2 || r.user_ignored);
-        if muted || blocked || self.store.my_status == "dnd" {
+        if muted || blocked || self.store.my_status == "dnd" || self.prefs.quiet.now() {
             return;
         }
         let reading = self.screen == Screen::Main && self.current_channel == Some(channel) && self.ctx.input(|i| i.focused) && !self.onboarding_covers_chat();
         let sound = if reading { self.prefs.sound_current_channel } else { self.prefs.sound_message };
         if sound && !suppress_sound && self.prefs.sounds_allowed() {
-            self.audio.cue(crate::audio::Cue::Message, self.cue_volume());
+            self.message_sound(guild, channel, author, reading);
         }
         if reading || self.prefs.streaming_hides(|p| p.streamer_no_notifications) {
             return;
@@ -5684,11 +5930,12 @@ impl RustCord {
         if cfg!(windows) && self.hwnd == 0 {
             return;
         }
-        let ui_theme = self.prefs.ui_theme.see_through();
+        let ui_theme = self.prefs.ui_theme.see_through() && !crate::safe_mode::on();
         let theme = self.theme_report.as_ref().is_some_and(|r| r.clear_window);
         let own = self.own_transparency();
         let material = match () {
             _ if ui_theme => Material::Acrylic,
+            _ if own && self.prefs.window_blur && self.prefs.window_blur_soft => Material::Soft,
             _ if own && self.prefs.window_blur => Material::Blurred,
             _ if own => Material::Clear,
             _ => self.prefs.see_through_material,
@@ -5743,7 +5990,7 @@ impl RustCord {
     /// The window is see-through because of Appearance → Window
     /// Transparency: for any theme that doesn't bring its own.
     pub(crate) fn own_transparency(&self) -> bool {
-        self.prefs.window_transparency > 0.0 && !self.theme_brings_transparency()
+        self.prefs.window_transparency > 0.0 && !self.theme_brings_transparency() && !crate::safe_mode::on()
     }
 
     /// The UI theme or the colour theme decides what shows through the
@@ -5758,6 +6005,11 @@ impl RustCord {
         let own = self.own_transparency() && self.see_through;
         let percent = if own { self.prefs.window_transparency } else { self.prefs.glass_transparency };
         self.theme.glass_clear = (percent / 100.0).clamp(0.0, 1.0);
+        // Text has to stay readable over a wallpaper: a bright one behind a
+        // dark theme shows through less (and a dark one behind a light theme).
+        if let (Some(average), None, false) = (self.theme_extra.wallpaper_average, &self.theme.theme_glass, own) {
+            self.theme.glass_clear *= crate::wallpaper_filter::readable_share(average, self.theme.light);
+        }
         crate::style::outline_text(if own { self.theme.glass_clear } else { 0.0 }, self.theme.light);
     }
 
@@ -6277,6 +6529,16 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
     if let Ok(mut q) = DEV_SYNTH.lock() {
         raw.events.append(&mut q);
     }
+    // `shot C:\shots\frame.raw`: the frame asked for with it, as its width
+    // and height (32-bit little-endian) and its RGBA pixels. (A picture of
+    // the window through Windows is an old one while the screens sleep.)
+    static SHOT: Mutex<Option<String>> = Mutex::new(None);
+    let frame = raw.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None });
+    if let Some((image, to)) = frame.and_then(|i| Some((i, SHOT.lock().ok()?.take()?))) {
+        let mut bytes: Vec<u8> = image.size.iter().flat_map(|side| (*side as u32).to_le_bytes()).collect();
+        bytes.extend(image.pixels.iter().flat_map(|p| p.to_array()));
+        let _ = std::fs::write(&to, bytes);
+    }
     let path = std::env::temp_dir().join("rustcord-dev-input.txt");
     let Ok(mut q) = QUEUE.lock() else { return };
     if q.is_empty() {
@@ -6410,6 +6672,12 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
         ("send", _) => dev_action(DevAction::Send(rest.to_string())),
         // `voice-message 3`: the open channel's microphone button held for 3 s (VoiceMessages).
         ("voice-message", [secs, ..]) => dev_action(DevAction::VoiceMessage(*secs)),
+        ("shot", _) => {
+            if let Ok(mut to) = SHOT.lock() {
+                *to = Some(rest.trim().to_string());
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
         // `drop C:\shots\pic.png`: that file dropped onto the window.
         ("drop", _) => raw.dropped_files.push(egui::DroppedFile { path: Some(rest.trim().into()), ..Default::default() }),
         _ => {}
@@ -6608,6 +6876,9 @@ impl eframe::App for RustCord {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_nav();
         self.save_window_place();
+        if self.rencord.enabled("UserHistory").is_some() || self.rencord.entries().iter().any(|e| e.meta.id == "MessageLogger" && rencord::plugins::message_logger::persistent(&e.settings)) {
+            self.rencord.save();
+        }
         self.close_call_popout();
         if self.zoom_unsaved.take().is_some() {
             self.save_prefs();
@@ -6772,6 +7043,7 @@ impl eframe::App for RustCord {
                     CustomAction::ToggleOverlayLock => self.toggle_overlay_lock(ctx),
                     CustomAction::ActivateOverlayChat => self.activate_overlay_chat(ctx),
                     CustomAction::ToggleScreenShare => self.toggle_screen_share_key(),
+                    CustomAction::TogglePauseStream => self.toggle_own_stream_paused(),
                     CustomAction::NavigateBack => self.navigate_history(false),
                     CustomAction::NavigateForward => self.navigate_history(true),
                     CustomAction::ToggleQuickSwitcher => {
@@ -6826,6 +7098,7 @@ impl eframe::App for RustCord {
         self.translator.poll();
         self.translate_online_tick();
         self.invites_tick(ctx);
+        self.gifts_tick(ctx);
         if let (Some(action), Some(ch)) = (DEV_ACTION.lock().ok().and_then(|mut a| a.take()), self.current_channel) {
             match action {
                 DevAction::Send(text) => self.send_message(ch, text),
@@ -6842,7 +7115,14 @@ impl eframe::App for RustCord {
         // (perf measurements with another window in front).
         static ALWAYS_ANIMATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let always = *ALWAYS_ANIMATE.get_or_init(|| crate::diagnostics::dev_var_os("RUSTCORD_DEV_ANIMATE").is_some());
-        crate::ui::set_animating(always || ctx.input(|i| i.focused));
+        let focused = ctx.input(|i| i.focused);
+        // (A `discord://` link brings the window to the front.)
+        if focused && (!self.was_focused || crate::deep_links::waiting()) {
+            self.follow_left_link();
+        }
+        self.was_focused = focused;
+        self.easter_eggs_ui(ctx);
+        crate::ui::set_animating(always || focused);
         self.rgb_tick(ctx);
         // Your place goes to disk 2 s after it last changed (and on exit).
         if self.nav_dirty.get().is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -6889,7 +7169,9 @@ impl eframe::App for RustCord {
             }
         }
         self.check_window_frame(ctx);
+        self.theme_hot_reload_tick(ctx);
         self.typing_tick(ctx);
+        self.battery_tick();
         self.sync_backdrop(ctx);
         // Games the profile cards drew but RustCord doesn't know yet.
         let wanted: Vec<Id> = self.apps_wanted.borrow_mut().drain().filter(|id| self.apps_requested.insert(*id)).collect();
@@ -6912,6 +7194,7 @@ impl eframe::App for RustCord {
         self.rpc_tick();
         self.games_tick();
         self.auto_game_status_tick();
+        self.vencord_extras_tick();
         self.spotify_panel_tick(ctx);
         self.spam_warnings_tick();
         self.saved_tick();
@@ -6934,11 +7217,13 @@ impl eframe::App for RustCord {
         self.manage_players(ctx, frame);
         if !hibernated {
             self.settings_window(ctx);
+            self.message_log(ctx);
             self.keyboard_combos_ui(ctx);
             self.request_log_ui(ctx);
             self.spam_warnings_ui(ctx);
             self.voice_warning_ui(ctx);
             self.invite_window_ui(ctx);
+            self.gift_window_ui(ctx);
             self.leaving_ui(ctx);
             self.fake_nitro_ui(ctx);
             self.logout_confirm_ui(ctx);

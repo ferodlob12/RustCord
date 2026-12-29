@@ -134,8 +134,10 @@ pub fn nagbar(ctx: &egui::Context, t: &Theme, id: &'static str, colors: (Color32
         let x = (middle - total / 2.0).max(row.left() + 4.0);
         p.galley(pos2(x, cy - text.size().y / 2.0), text, fg);
         if let Some(label) = label {
+            let label_text = button.unwrap_or_default();
             let button = Rect::from_min_size(pos2((x + total - button_w).round(), cy - 12.0), vec2(button_w, 24.0));
             let b = ui.interact(button, egui::Id::new((id, "action")), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            super::a11y(&b, egui::WidgetType::Button, label_text);
             if b.hovered() {
                 p.rect_filled(button, 3.0, hover);
             }

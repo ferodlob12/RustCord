@@ -120,6 +120,12 @@ pub enum Command {
     /// message's card (`card`: not sent while the route is held) or a
     /// clicked link. Answered as `Event::InviteLookedUp`.
     LookupInvite { key: String, path: String, card: bool },
+    /// Look up the gift `code`, once, for a card; `agreement`: ask for its
+    /// subscription's terms too (your own gifts and ones with a message, as
+    /// web does). Answered as `Event::GiftLookedUp`.
+    LookupGift { code: String, agreement: bool },
+    /// Claim the gift `code`, found in `channel`. Answered as `Event::GiftClaimed`.
+    ClaimGift { code: String, channel: Id },
     /// An invite to a channel: expiry in seconds (0 = never), uses (0 = no
     /// limit), and "Invite a Guest" (temporary membership).
     CreateInvite { channel: Id, max_age: u32, max_uses: u32, temporary: bool },
@@ -226,10 +232,13 @@ pub enum Command {
     DetectedGame(Option<serde_json::Value>),
     /// Download Discord's list of detectable games (sending the saved list's ETag) and save it.
     FetchDetectables(Option<String>),
-    /// How loud one person plays (0.0–2.0; 0 for a local mute). Kept for later calls too.
+    /// Is this site on Discord's list of harmful ones (see `bad_domains`)?
+    CheckDomain(String),
+    /// How loud one person plays (0.0–5.0; 0 for a local mute). Kept for later calls too.
     VoiceUserVolume { user: Id, volume: f32 },
     /// The call's outgoing voice bitrate (bit/s), from its channel.
     VoiceBitrate(u32),
+    CompareRegions(std::sync::mpsc::Sender<Vec<voice::RegionLatency>>),
     /// Any REST call (settings screens use this): the answer comes back as
     /// `Event::Api` with the same `tag`.
     Api { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value> },
@@ -313,6 +322,27 @@ pub fn page_request(request: discord::http::PageRequest, wanted: std::sync::Arc<
     });
 }
 
+/// Why Discord refused a request: its status and error code (None: no answer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub status: Option<u16>,
+    pub code: Option<u64>,
+    pub message: String,
+}
+
+/// A lookup's outcome, as the cards read it.
+fn looked_up<E: std::fmt::Display>(result: Result<discord::http::InviteLookup, E>) -> crate::invites::Answer {
+    use crate::invites::Answer;
+    match result {
+        Ok(discord::http::InviteLookup::Answered { status, body }) => {
+            let retry_after = body["retry_after"].as_f64();
+            Answer::Status { status, body, retry_after }
+        }
+        Ok(discord::http::InviteLookup::Held(_)) => Answer::Held,
+        Err(e) => Answer::Failed(format!("{e:#}")),
+    }
+}
+
 pub enum Event {
     Gateway(GatewayEvent),
     /// Discord refused the login on a request: the session is over, as
@@ -344,6 +374,8 @@ pub enum Event {
     AddServer { request: crate::features::AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge>, code: Option<u64> },
     /// What looking up an invite came to.
     InviteLookedUp { key: String, answer: crate::invites::Answer },
+    GiftLookedUp { code: String, answer: crate::invites::Answer },
+    GiftClaimed { code: String, result: Result<(), Refusal> },
     /// An invite accepted into a server's application rather than the
     /// server: Discord's whole answer (`join_request`, `guild`, `show_verification_form`).
     InviteApplication { key: String, invite: serde_json::Value },
@@ -374,6 +406,8 @@ pub enum Event {
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
     /// Discord's list of detectable games was saved (how many games it has here).
     DetectablesSaved(Result<usize, String>),
+    /// What [`Command::CheckDomain`] asked.
+    DomainChecked { host: String, harmful: bool },
     /// Account settings (folders, status, custom status) from settings-proto.
     Settings(discord::settings_proto::UserSettings),
     /// A page of pins (`before`: which page it answers).
@@ -1371,16 +1405,27 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::LookupInvite { key, path, card } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    use crate::invites::Answer;
-                    let answer = match http.lookup_invite(&path, card).await {
-                        Ok(discord::http::InviteLookup::Answered { status, body }) => {
-                            let retry_after = body["retry_after"].as_f64();
-                            Answer::Status { status, body, retry_after }
-                        }
-                        Ok(discord::http::InviteLookup::Held(_)) => Answer::Held,
-                        Err(e) => Answer::Failed(format!("{e:#}")),
-                    };
+                    let answer = looked_up(http.lookup_invite(&path, card).await);
                     em.emit(Event::InviteLookedUp { key, answer });
+                });
+            }
+            Command::LookupGift { code, agreement } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let answer = looked_up(http.lookup_gift(&code, agreement).await);
+                    em.emit(Event::GiftLookedUp { code, answer });
+                });
+            }
+            Command::ClaimGift { code, channel } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.claim_gift(&code, Some(channel)).await.map(|_| ()).map_err(|e| {
+                        let refused = e.downcast_ref::<discord::http::ApiError>();
+                        // (Sent again after each "slow down", until it gave up.)
+                        let status = refused.map(|a| a.status).or(format!("{e}").starts_with("rate limited").then_some(429));
+                        Refusal { status, code: refused.and_then(|a| a.code), message: format!("{e:#}") }
+                    });
+                    em.emit(Event::GiftClaimed { code, result });
                 });
             }
             Command::CreateInvite { channel, max_age, max_uses, temporary } => {
@@ -1652,6 +1697,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(payload));
                 }
+            }
+            Command::CompareRegions(reply) => {
+                let client = http.plain_client().clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(crate::rtc_regions::compare(&client).await);
+                });
             }
             Command::VoiceBitrate(bitrate) => {
                 log::info!("voice: sending at the channel's {} kbit/s", bitrate / 1000);
@@ -2372,6 +2423,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::DetectablesSaved(result));
                 });
             }
+            Command::CheckDomain(host) => {
+                let (client, em) = (http.plain_client().clone(), em.clone());
+                tokio::spawn(async move {
+                    let harmful = harmful_site(&client, host.clone()).await;
+                    em.emit(Event::DomainChecked { host, harmful });
+                });
+            }
         }
     }
 }
@@ -2439,7 +2497,31 @@ async fn resolve_rpc_assets(
 /// Discord's list of detectable games, as Discord's apps ask for it (with
 /// the saved list's ETag), read and saved off the async threads.
 async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Result<usize, String> {
-    let url = crate::games::LIST_URL;
+    let list = fetch_list(client, crate::games::LIST_URL, etag, crate::games::LIST_MAX_BYTES).await?;
+    let save = move || crate::games::save_list(list.as_ref().map(|(body, etag)| (body.as_slice(), etag.as_deref())));
+    tokio::task::spawn_blocking(save).await.map_err(|e| e.to_string())?
+}
+
+/// Whether Discord's list of harmful sites names `host`. The list is asked for
+/// first when the saved one is a day old; if it doesn't come, the old one has to do.
+async fn harmful_site(client: &reqwest::Client, host: String) -> bool {
+    use crate::bad_domains as sites;
+    let (etag, old) = tokio::task::spawn_blocking(sites::saved).await.unwrap_or((None, true));
+    if old {
+        let saved = match fetch_list(client, sites::LIST_URL, etag, sites::LIST_MAX_BYTES).await {
+            Ok(list) => tokio::task::spawn_blocking(move || sites::save(list.as_ref().map(|(body, etag)| (body.as_slice(), etag.as_deref())))).await.unwrap_or_else(|e| Err(e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            log::warn!("links: Discord's list of harmful sites didn't arrive: {e}");
+        }
+    }
+    tokio::task::spawn_blocking(move || sites::lists(&host)).await.unwrap_or(false)
+}
+
+/// A list from Discord's CDN with its ETag, at most `most` bytes long; None
+/// when the one saved with `etag` is still the newest.
+async fn fetch_list(client: &reqwest::Client, url: &str, etag: Option<String>, most: usize) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
     let sent = std::time::Instant::now();
     let mut req = client.get(url);
     if let Some(etag) = &etag {
@@ -2449,7 +2531,7 @@ async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Re
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         discord::reqlog::record_media("GET", url, sent, Some(304), 0, None);
-        return tokio::task::spawn_blocking(|| crate::games::save_list(None)).await.map_err(|e| e.to_string())?;
+        return Ok(None);
     }
     if !status.is_success() {
         discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), 0, None);
@@ -2458,14 +2540,14 @@ async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Re
     let new_etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-        if body.len() + chunk.len() > crate::games::LIST_MAX_BYTES {
+        if body.len() + chunk.len() > most {
             discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, Some("too big; not read".into()));
             return Err("the list is too big".into());
         }
         body.extend_from_slice(&chunk);
     }
     discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, None);
-    tokio::task::spawn_blocking(move || crate::games::save_list(Some((&body, new_etag.as_deref())))).await.map_err(|e| e.to_string())?
+    Ok(Some((body, new_etag)))
 }
 
 /// Why Discord refused a friend request, in its Add Friend form's words
@@ -2718,6 +2800,29 @@ pub fn spawn_wallpaper_fetch(client: reqwest::Client, url: String, backdrop: ren
 }
 
 async fn fetch_wallpaper(client: &reqwest::Client, url: &str, backdrop: rencord::theme::Backdrop, view: [f32; 2]) -> Result<(egui::ColorImage, [u8; 3]), String> {
+    if let Some(own) = crate::ui::own_look::file_of(url) {
+        let bytes = tokio::fs::read(own).await.map_err(|e| e.to_string())?;
+        return prepare_wallpaper(bytes, backdrop, view).await;
+    }
+    if let Some(local) = url.strip_prefix(crate::theme_files::LOCAL_WALLPAPER_SCHEME) {
+        let path = std::path::Path::new(local);
+        if !crate::theme_files::is_wallpaper_image(path) {
+            return Err("unsupported local wallpaper image type".into());
+        }
+        let meta = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
+        if meta.len() > WALLPAPER_MAX_BYTES as u64 {
+            return Err(format!("the picture is over {} MB", WALLPAPER_MAX_BYTES / (1024 * 1024)));
+        }
+        let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+        return prepare_wallpaper(bytes, backdrop, view).await;
+    }
+    // (A picture the theme carries in itself.)
+    if let Some((_, inline)) = url.strip_prefix("data:image/").and_then(|data| data.split_once(";base64,")) {
+        use base64::Engine;
+        let text: String = inline.split_whitespace().collect();
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim_end_matches('=')).map_err(|e| e.to_string())?;
+        return prepare_wallpaper(bytes, backdrop, view).await;
+    }
     if !url.starts_with("https://") {
         return Err("only https:// pictures are loaded".into());
     }
@@ -2767,13 +2872,22 @@ async fn fetch_wallpaper(client: &reqwest::Client, url: &str, backdrop: rencord:
             body
         }
     };
+    prepare_wallpaper(bytes, backdrop, view).await
+}
+
+/// Decoded, fitted into [`WALLPAPER_MAX_SIZE`] and with `backdrop` applied,
+/// off the UI thread.
+async fn prepare_wallpaper(bytes: Vec<u8>, backdrop: rencord::theme::Backdrop, view: [f32; 2]) -> Result<(egui::ColorImage, [u8; 3]), String> {
     tokio::task::spawn_blocking(move || {
         crate::net_images::survive_panic("wallpaper", || {
             let picture = crate::net_images::decode_limited(&bytes).map_err(|e| format!("not a picture RustCord can show ({e})"))?;
             let (w, h) = WALLPAPER_MAX_SIZE;
-            let picture = if picture.width() > w || picture.height() > h { picture.resize(w, h, image::imageops::FilterType::Triangle) } else { picture };
+            let texture = crate::wallpaper_filter::is_texture(picture.width(), picture.height());
+            let picture = if !texture && (picture.width() > w || picture.height() > h) { picture.resize(w, h, image::imageops::FilterType::Triangle) } else { picture };
+            let rgba = picture.into_rgba8();
+            let rgba = if texture { crate::wallpaper_filter::tiled(&rgba, view.map(|side| side as u32), (w, h)) } else { rgba };
             // (The theme's blur, once here rather than on every frame.)
-            let rgba = crate::wallpaper_filter::apply(picture.into_rgba8(), backdrop, view);
+            let rgba = crate::wallpaper_filter::apply(rgba, backdrop, view);
             let average = crate::wallpaper_filter::average(&rgba);
             let size = [rgba.width() as usize, rgba.height() as usize];
             Ok((crate::net_images::rgba_into_image(size, rgba.into_raw()), average))

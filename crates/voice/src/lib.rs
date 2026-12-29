@@ -39,6 +39,9 @@
 mod activity;
 mod agc;
 mod audio;
+// (macOS shares no device's sound.)
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+mod call_microphone;
 mod ogg_opus;
 mod ogg_writer;
 mod capture;
@@ -50,6 +53,10 @@ mod mic;
 mod mic_app;
 mod mic_sound;
 mod mixer;
+mod limiter;
+mod effects;
+pub use effects::{VoiceEffects, set_voice_effects};
+pub use limiter::{set_volume_limit, volume_limit};
 mod presentation;
 mod regions;
 mod screen;
@@ -174,6 +181,8 @@ pub enum VoiceEvent {
     UserLeft(u64),
     /// Voice gateway heartbeat round trip in milliseconds.
     Ping(u32),
+    /// Receiver feedback for sent audio. Loss is a fraction in units of 1/256.
+    Quality { jitter_ms: u32, loss: u8 },
     /// Where connecting stands, for the log and the status line: "connecting" (opening the
     /// voice WebSocket), "discovering" (UDP address discovery), "securing" (transport key
     /// received, DAVE group negotiation), "waiting for a peer" (secured, alone in the
@@ -356,12 +365,12 @@ impl VoiceHandle {
         self.shared.update(|controls| controls.deafened = deaf);
     }
 
-    /// Per-user playback volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
+    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_user_volume(&self, user_id: u64, volume: f32) {
         if user_id == 0 || !volume.is_finite() {
             return;
         }
-        let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+        let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
         self.shared
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
     }
@@ -543,6 +552,7 @@ fn forward(
         Status::UserJoined(user) => events.emit(VoiceEvent::UserJoined(user)),
         Status::UserLeft(user) => events.emit(VoiceEvent::UserLeft(user)),
         Status::Ping(ms) => events.emit(VoiceEvent::Ping(ms)),
+        Status::Quality { jitter_ms, loss } => events.emit(VoiceEvent::Quality { jitter_ms, loss }),
         Status::RemoteAudio => {}
     }
 }
@@ -776,6 +786,11 @@ pub struct ScreenSource {
 }
 
 impl ScreenSource {
+    /// A capture card or camera ([`share_devices`]) rather than a screen or window.
+    pub fn is_device(&self) -> bool {
+        self.id.starts_with("camera:")
+    }
+
     /// The desktop has to be asked first ([`ScreenSource::pick`]) before this can be shared.
     pub fn needs_pick(&self) -> bool {
         self.system_picker && self.picked.is_none()
@@ -823,6 +838,27 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
             picked: None,
         })
         .collect())
+}
+
+/// The capture cards and cameras that can be shared like a screen (Discord's Devices), by
+/// name: nothing is opened, so no camera's light comes on. The sound input of the same device
+/// goes along, unless it is the microphone of the call. Blocking, tens of milliseconds: call
+/// it off the UI thread. Empty where screens can't be shared either (macOS).
+pub fn share_devices() -> Vec<ScreenSource> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    cameras()
+        .into_iter()
+        .map(|device| ScreenSource {
+            id: device.id,
+            name: device.name,
+            is_window: false,
+            system_picker: false,
+            game: false,
+            picked: None,
+        })
+        .collect()
 }
 
 /// The other applications playing sound now, by name, for choosing which of them a share's
@@ -941,6 +977,8 @@ pub struct StreamStats {
     pub engine: &'static str,
     /// Frames dropped / keyframes requested since start (diagnostics).
     pub dropped: u64,
+    /// Pictures decoded too late for presentation (watching only).
+    pub late: u64,
     pub keyframe_requests: u64,
 }
 
@@ -1028,6 +1066,7 @@ struct StreamInner {
     stopper: Stopper,
     /// Capture and encoding; dropping it stops them.
     worker: Mutex<Option<screen::Worker>>,
+    user_paused: Arc<AtomicBool>,
     preview: video_receive::VideoSink,
     preview_wanted: Arc<AtomicBool>,
     /// What the running connection announces, once the capture has switched to it.
@@ -1054,15 +1093,14 @@ impl StreamInner {
         quality: StreamQuality,
         with_audio: bool,
     ) -> Result<(), &'static str> {
-        let id = screen::SourceId::parse(&source.id)
-            .filter(|id| !matches!(id, screen::SourceId::Camera(_)))
-            .ok_or("Unknown screen source")?;
+        let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
         if source.needs_pick() {
             return Err("Choose what to share again");
         }
         let mut settings =
-            screen::Settings::new(id, screen::source_size(id)?, quality, with_audio)?;
+            screen::Settings::new(id, screen::share_size(id, quality)?, quality, with_audio)?;
         settings.follow = source.game;
+        settings.share = true;
         let outcome = self
             .worker
             .lock()
@@ -1080,6 +1118,19 @@ impl StreamInner {
     }
 }
 impl StreamHandle {
+    /// Pause or resume encoding and audio for your own outgoing stream.
+    pub fn set_own_paused(&self, paused: bool) {
+        self.inner.user_paused.store(paused, Ordering::Release);
+        if let Some(worker) = self
+            .inner
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            worker.set_user_paused(paused);
+        }
+    }
     /// Stop sharing. Idempotent; also on drop. `Disconnected { reason: None }` follows unless
     /// the stream had already ended. Gateway opcode 19 (Stream Delete) is the caller's job.
     pub fn stop(&self) {
@@ -1140,7 +1191,7 @@ pub struct WatchHandle {
 struct WatchInner {
     stopper: Stopper,
     output: video_receive::VideoSink,
-    /// Stream audio playback percentage, 0..=200.
+    /// Stream audio playback percentage, 0..=500.
     volume: Arc<AtomicU16>,
 }
 impl WatchHandle {
@@ -1183,10 +1234,10 @@ impl WatchHandle {
     pub fn stats(&self) -> StreamStats {
         self.inner.output.stats.snapshot()
     }
-    /// Stream audio volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
+    /// Stream audio volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_volume(&self, volume: f32) {
         if volume.is_finite() {
-            let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+            let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
             self.inner.volume.store(percent, Ordering::Relaxed);
         }
     }
@@ -1241,6 +1292,7 @@ impl VoiceHandle {
         let inner = Arc::new(StreamInner {
             stopper,
             worker: Mutex::new(None),
+            user_paused: Arc::new(AtomicBool::new(false)),
             preview: preview.clone(),
             preview_wanted: preview_wanted.clone(),
             changes,
@@ -1255,9 +1307,10 @@ impl VoiceHandle {
                 let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
                 // Source lookup and capture start enumerate windows: keep them off the runtime.
                 let (worker, video) = tokio::task::spawn_blocking(move || {
-                    let size = screen::source_size(id)?;
+                    let size = screen::share_size(id, quality)?;
                     let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
                     settings.follow = source.game;
+                    settings.share = true;
                     screen::Worker::start(settings, source.picked, preview, preview_wanted, followed)
                 })
                 .await
@@ -1270,6 +1323,7 @@ impl VoiceHandle {
                     if supervisor.stopper.stopping() {
                         return Ok(());
                     }
+                    worker.set_user_paused(supervisor.user_paused.load(Ordering::Acquire));
                     *slot = Some(worker);
                 }
                 let credentials = stream::StreamCredentials {
@@ -1594,15 +1648,15 @@ mod tests {
             set_volume(&mut volumes, user, 10);
         }
         assert_eq!(volumes.len(), 70);
-        // The handle converts 0.0..=2.0 to percentages, clamping out-of-range values.
+        // The handle converts 0.0..=5.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
-        handle.set_user_volume(9, 3.5);
+        handle.set_user_volume(9, 6.5);
         handle.set_user_volume(10, -1.0);
         handle.set_user_volume(11, 0.256);
         handle.set_user_volume(12, f32::NAN);
         handle.set_self_mute(true);
         let controls = receiver.borrow().clone();
-        assert_eq!(controls.user_volumes.get(&9), Some(&200));
+        assert_eq!(controls.user_volumes.get(&9), Some(&500));
         assert_eq!(controls.user_volumes.get(&10), Some(&0));
         assert_eq!(controls.user_volumes.get(&11), Some(&26));
         assert!(!controls.user_volumes.contains_key(&12));

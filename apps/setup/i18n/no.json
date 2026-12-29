@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Innstillingene, hurtigbufferen og den lagrede innloggingen din ble også slettet.",
   "the installed program couldn't be moved aside": "det installerte programmet kunne ikke flyttes midlertidig",
   "{e}; the installed program stays as {path} ({back})": "{e}. Det installerte programmet blir liggende på {path} ({back})",
-  "{free} free on {drive}": "{free} ledig på {drive}"
+  "{free} free on {drive}": "{free} ledig på {drive}",
+  "Back": "Tilbake"
 }

@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "A beállításaidat, a gyorsítótárat és a mentett bejelentkezési adataidat is töröltük.",
   "the installed program couldn't be moved aside": "nem sikerült ideiglenesen áthelyezni a telepített programot",
   "{e}; the installed program stays as {path} ({back})": "{e}. A telepített program itt marad: {path} ({back})",
-  "{free} free on {drive}": "Szabad hely a(z) {drive} meghajtón: {free}"
+  "{free} free on {drive}": "Szabad hely a(z) {drive} meghajtón: {free}",
+  "Back": "Vissza"
 }

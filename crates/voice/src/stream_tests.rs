@@ -153,6 +153,8 @@ async fn exchange() {
             cursor: false,
             audio: true,
             follow: false,
+            native: (320, 240),
+            share: true,
         },
         frames,
         ready: ready.clone(),
@@ -162,6 +164,7 @@ async fn exchange() {
         audio_epoch: epoch.clone(),
         failure: Arc::new(OnceLock::new()),
         stats: Arc::default(),
+        user_paused: Arc::new(AtomicBool::new(false)),
     };
     let sender_url = url.clone();
     let (changes_tx, changes) = tokio::sync::mpsc::channel(1);
@@ -445,7 +448,7 @@ async fn exchange() {
     // Another source and quality mid-stream: the same connection announces them again, with
     // the same SSRCs, and the capture's frames carry on.
     changes_tx
-        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false, follow: false })
+        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false, follow: false, native: (640, 480), share: true })
         .await
         .unwrap();
     let announcement = loop {
@@ -569,6 +572,8 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
             cursor: false,
             audio: false,
             follow: false,
+            native: (320, 240),
+            share: true,
         },
         frames,
         ready: Arc::new(AtomicBool::new(false)),
@@ -578,6 +583,7 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
         audio_epoch: Arc::new(AtomicU64::new(0)),
         failure: failure.clone(),
         stats: Arc::default(),
+        user_paused: Arc::new(AtomicBool::new(false)),
     };
     let sender = tokio::spawn(run_stream(
         credentials(1),

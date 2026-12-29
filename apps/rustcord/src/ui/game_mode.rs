@@ -4,17 +4,50 @@
 
 use super::button::{Button, Size};
 use crate::app::{RustCord, Screen};
-use crate::hibernate::View;
+use crate::hibernate::{ForGame, GameMode, View};
 use crate::i18n::{tr, trf};
+use crate::style::Theme;
 use discord::model::{channel_kind, Id, Message};
-use eframe::egui::{self, Align, CentralPanel, Color32, Frame, Key, Label, Layout, RichText, ScrollArea, TextEdit, TopBottomPanel};
+use eframe::egui::{self, Align, CentralPanel, Color32, Frame, Key, Label, Layout, RichText, TextEdit, TopBottomPanel};
 
 /// Messages the text chat shows.
 const MESSAGES: usize = 50;
 /// Chats its list offers.
 const CHATS: usize = 20;
 
+/// The most games listed under Settings > System > Game Mode.
+const LISTED: usize = 12;
+
 impl RustCord {
+    /// Settings > System > Game Mode: a choice for single games, those with
+    /// one first, then the ones seen in front or in Registered Games.
+    pub(super) fn game_modes_ui(&mut self, ui: &mut egui::Ui, t: &Theme) {
+        let mut games: Vec<(String, String)> = self.prefs.game_modes.iter().map(|g| (g.exe.clone(), g.name.clone())).collect();
+        let known = self.overlay.seen.iter().map(|g| (&g.exe, &g.name)).chain(self.games.registered.iter().map(|g| (&g.exe, &g.name)));
+        for (exe, name) in known {
+            if games.len() < LISTED && !games.iter().any(|(e, _)| e == exe) {
+                games.push((exe.clone(), if name.is_empty() { exe.clone() } else { name.clone() }));
+            }
+        }
+        super::settings::subheading(ui, t, "Single games");
+        if games.is_empty() {
+            super::settings::note(ui, t, "Games you play show up here, each with a choice of its own, once RustCord has seen them while Game Mode or the Game Overlay is on.");
+            return;
+        }
+        const MODES: [GameMode; 3] = [GameMode::Off, GameMode::Blank, GameMode::Text];
+        for (exe, name) in games {
+            let own = self.prefs.game_modes.iter().position(|g| g.exe == exe);
+            let current = own.and_then(|i| MODES.iter().position(|m| *m == self.prefs.game_modes[i].mode)).map_or(0, |i| i + 1);
+            let options = ["As for every game", "Change nothing", "Blank window", "One chat, text only"];
+            let Some(i) = super::settings::choice_row(ui, t, &format!("game_mode:{exe}"), &name, &exe, &options, current) else { continue };
+            self.prefs.game_modes.retain(|g| g.exe != exe);
+            if let Some(mode) = i.checked_sub(1).map(|i| MODES[i]) {
+                self.prefs.game_modes.push(ForGame { exe, name, mode });
+            }
+            self.save_prefs();
+        }
+    }
+
     pub fn game_mode_ui(&mut self, ctx: &egui::Context) {
         if self.hibernate.view() == View::Text && self.screen == Screen::Main {
             self.title_bar(ctx);
@@ -87,7 +120,7 @@ impl RustCord {
         self.ensure_loaded(channel);
         self.text_chat_box(ctx, channel, fill);
         CentralPanel::default().frame(Frame::none().fill(fill).inner_margin(egui::Margin { left: 12.0, right: 4.0, top: 0.0, bottom: 0.0 })).show(ctx, |ui| {
-            let out = ScrollArea::vertical().id_salt(("game_mode_chat", channel.0)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            let out = crate::ui::scroll::vertical().id_salt(("game_mode_chat", channel.0)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for line in self.text_lines(channel) {
                     if let Some((who, when)) = line.head {

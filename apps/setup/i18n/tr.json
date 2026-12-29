@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Ayarların, önbellek ve kayıtlı oturum bilgilerin de silindi.",
   "the installed program couldn't be moved aside": "yüklü program geçici olarak başka bir konuma taşınamadı",
   "{e}; the installed program stays as {path} ({back})": "{e}. Yüklü program {path} konumunda kaldı ({back})",
-  "{free} free on {drive}": "{drive} sürücüsünde {free} boş alan"
+  "{free} free on {drive}": "{drive} sürücüsünde {free} boş alan",
+  "Back": "Geri"
 }

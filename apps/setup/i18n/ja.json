@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "設定、キャッシュ、保存済みのログイン情報も削除しました。",
   "the installed program couldn't be moved aside": "インストール済みのプログラムを一時的に移動できませんでした",
   "{e}; the installed program stays as {path} ({back})": "{e}。インストール済みのプログラムは{path}に残っています（{back}）",
-  "{free} free on {drive}": "{drive}の空き容量：{free}"
+  "{free} free on {drive}": "{drive}の空き容量：{free}",
+  "Back": "戻る"
 }

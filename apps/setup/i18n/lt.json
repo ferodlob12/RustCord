@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Taip pat ištrinti nustatymai, talpykla ir įrašyti prisijungimo duomenys.",
   "the installed program couldn't be moved aside": "nepavyko laikinai perkelti įdiegtos programos",
   "{e}; the installed program stays as {path} ({back})": "{e}. Įdiegta programa lieka čia: {path} ({back})",
-  "{free} free on {drive}": "Diske {drive} laisva {free}"
+  "{free} free on {drive}": "Diske {drive} laisva {free}",
+  "Back": "Atgal"
 }

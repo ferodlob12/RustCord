@@ -419,6 +419,21 @@ impl RustCord {
         p.rect_filled(stage, 12.0, Color32::BLACK);
         let video = crate::golive::fit(stage, tex.size_vec2().x, tex.size_vec2().y);
         egui::Image::new((tex.id(), video.size())).rounding(8.0).paint_at(ui, video);
+        if own {
+            if self.go_live.as_ref().is_some_and(|g| g.paused) {
+                p.rect_filled(stage, 12.0, Color32::from_black_alpha(165));
+                p.text(stage.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, crate::i18n::tr("Stream paused"), crate::style::bold_font(20.0), Color32::WHITE);
+                let btn = egui::Rect::from_center_size(stage.center() + vec2(0.0, 22.0), vec2(140.0, 32.0));
+                let br = ui.interact(btn, egui::Id::new("own_stage_resume"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::ui::a11y(&br, egui::WidgetType::Button, crate::i18n::tr("Resume Stream"));
+                p.rect_filled(btn, 8.0, if br.hovered() { crate::voice_call::VOICE_GREEN.lerp_to_gamma(Color32::WHITE, 0.12) } else { crate::voice_call::VOICE_GREEN });
+                p.text(btn.center(), Align2::CENTER_CENTER, crate::i18n::tr("Resume Stream"), crate::style::medium(13.5), Color32::WHITE);
+                if br.clicked() {
+                    self.toggle_own_stream_paused();
+                }
+            }
+            self.stream_overlay(ui, stage, None);
+        }
         // Whose camera it is, bottom-left.
         let gid = self.viewport_channel().and_then(|c| self.store.channels.get(&c)).and_then(|c| c.guild_id);
         let name = self

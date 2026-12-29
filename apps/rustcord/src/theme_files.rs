@@ -49,6 +49,97 @@ pub fn is_css(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("css"))
 }
 
+/// Embedded bundled theme(s) available for one-click installation into the user's themes folder.
+struct BundledTheme {
+    file: &'static str,
+    css: &'static str,
+}
+
+const BUNDLED_THEMES: &[BundledTheme] = &[BundledTheme {
+    file: "FerminTrujillo.theme.css",
+    css: include_str!("../../../themes/FerminTrujillo.theme.css"),
+}];
+
+/// How many bundled themes aren't yet present in the user's themes folder.
+pub fn bundled_missing() -> usize {
+    let Some(dir) = dir() else { return 0 };
+    BUNDLED_THEMES.iter().filter(|b| !dir.join(b.file).exists()).count()
+}
+
+/// Install any missing bundled themes into `config_dir/themes`. Returns how many were installed.
+pub fn install_bundled() -> Result<usize, String> {
+    let dir = ensure_dir().map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for b in BUNDLED_THEMES {
+        let dest = dir.join(b.file);
+        if !dest.exists() {
+            std::fs::write(&dest, b.css).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    // Also copy companion image assets from a sibling `themes/` folder if running from source/bundle.
+    if let Ok(exe) = std::env::current_exe() {
+        let mut candidates = Vec::new();
+        if let Some(p) = exe.parent() {
+            candidates.push(p.join("themes"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("themes"));
+        }
+        for src_dir in candidates {
+            if let Ok(entries) = std::fs::read_dir(&src_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_wallpaper_image(&path) {
+                        if let Some(name) = path.file_name() {
+                            let dest = dir.join(name);
+                            if !dest.exists() {
+                                let _ = std::fs::copy(&path, &dest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Whether `path` names an allowed local wallpaper image file.
+pub fn is_wallpaper_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+}
+
+/// Prefix used internally when handing a verified local theme wallpaper to the loader.
+pub const LOCAL_WALLPAPER_SCHEME: &str = "local-wallpaper:";
+
+/// Resolve a theme's local wallpaper path safely relative to `theme_css_path`.
+/// Never allows remote URLs or non-image extensions.
+pub fn resolve_local_wallpaper(theme_css_path: &Path, raw: &str) -> Option<PathBuf> {
+    let cleaned = normalize_source(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
+        return None;
+    }
+    let candidate = PathBuf::from(&cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        theme_css_path.parent()?.join(candidate)
+    };
+    if !is_wallpaper_image(&resolved) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(&resolved).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    (meta.is_file() && is_wallpaper_image(&canon)).then_some(canon)
+}
+
 /// The theme files in the folder, by name. Reads only each file's first few
 /// KB (for its `@name`, `@author`, …).
 pub fn list() -> Vec<LocalTheme> {

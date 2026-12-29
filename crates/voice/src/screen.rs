@@ -41,6 +41,9 @@ mod capture;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[path = "screen/device_sound.rs"]
+mod device_sound;
 #[cfg(target_os = "linux")]
 #[path = "screen/gstreamer_linux.rs"]
 mod gstreamer;
@@ -148,6 +151,11 @@ pub(crate) struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The source's own size: what a camera is opened at.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub native: (u32, u32),
+    /// A Go Live stream, whose sound can be turned on while it runs; not the call's camera.
+    pub share: bool,
     pub cursor: bool,
     /// Share system audio with the screen; call microphone settings are independent.
     pub audio: bool,
@@ -195,6 +203,8 @@ impl Settings {
                 23..=45 => 30,
                 _ => 60,
             },
+            native: (source_width, source_height),
+            share: !matches!(source, SourceId::Camera(_)),
             cursor: true,
             audio,
             follow: false,
@@ -318,6 +328,7 @@ pub(crate) struct Video {
     pub settings: Settings,
     pub frames: tokio::sync::mpsc::Receiver<EncodedFrame>,
     pub ready: Arc<AtomicBool>,
+    pub user_paused: Arc<AtomicBool>,
     pub keyframe: Arc<AtomicBool>,
     /// Transport feedback target in bits per second, bounded by the selected quality.
     pub bitrate: Arc<AtomicU32>,
@@ -447,6 +458,33 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
     }
 }
 
+/// The size to share a source at, before the quality narrows it. A capture card or camera is
+/// opened no larger than the quality needs (every picture is converted at that size), but not
+/// smaller either while it has a larger one: some cards have a single size.
+pub(crate) fn share_size(id: SourceId, quality: crate::StreamQuality) -> Result<(u32, u32), &'static str> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let SourceId::Camera(camera) = id {
+        let (want, larger) = device_sizes(quality.max_height);
+        let size = camera::size(camera, want)?;
+        return if size.1 < want.1 && larger != want { camera::size(camera, larger) } else { Ok(size) };
+    }
+    let _ = quality;
+    source_size(id)
+}
+
+/// The size to ask a capture device for at a quality's height (0: as large as it has), and
+/// the one to ask for next when all it has at that is smaller.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn device_sizes(max_height: u32) -> ((u32, u32), (u32, u32)) {
+    const LARGEST: (u32, u32) = (MAX_SHARE_WIDTH, MAX_SHARE_HEIGHT);
+    match max_height {
+        0 => (LARGEST, LARGEST),
+        1..=720 => ((1280, 720), (1920, 1080)),
+        721..=1080 => ((1920, 1080), LARGEST),
+        _ => ((2560, 1440), LARGEST),
+    }
+}
+
 /// A new source or quality for a running share (with the desktop's pick when the new source
 /// is Linux's portal), and where its outcome goes.
 type Change = (
@@ -459,6 +497,8 @@ type Change = (
 pub(crate) struct Worker {
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    user_paused: Arc<AtomicBool>,
+    keyframe: Arc<AtomicBool>,
     changes: std::sync::mpsc::Sender<Change>,
 }
 
@@ -482,6 +522,7 @@ impl Worker {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
+        let user_paused = Arc::new(AtomicBool::new(false));
         let audio_epoch = Arc::new(AtomicU64::new(0));
         let keyframe = Arc::new(AtomicBool::new(true));
         let bitrate = Arc::new(AtomicU32::new(settings.bit_rate()));
@@ -490,13 +531,13 @@ impl Worker {
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
         let (send, frames) = tokio::sync::mpsc::channel(3);
-        // A screen share can turn its system audio on later (`change`), so its queue is there
-        // from the start; a camera has none.
-        let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
-            (None, None)
-        } else {
+        // A screen share (or capture card with audio) can turn its system audio on later (`change`),
+        // so its queue is there from the start; the call's camera has none.
+        let (audio_send, audio) = if settings.share {
             let (send, receive) = tokio::sync::mpsc::channel(16);
             (Some(send), Some(receive))
+        } else {
+            (None, None)
         };
         let (changes, changed) = std::sync::mpsc::channel();
         let shared = Shared {
@@ -504,6 +545,7 @@ impl Worker {
             pick,
             stop: stop.clone(),
             ready: ready.clone(),
+            user_paused: user_paused.clone(),
             keyframe: keyframe.clone(),
             bitrate: bitrate.clone(),
             audio_epoch: audio_epoch.clone(),
@@ -534,12 +576,15 @@ impl Worker {
             Self {
                 stop,
                 ready: ready.clone(),
+                user_paused: user_paused.clone(),
+                keyframe: keyframe.clone(),
                 changes,
             },
             Video {
                 settings,
                 frames,
                 ready,
+                user_paused,
                 keyframe,
                 bitrate,
                 audio,
@@ -569,6 +614,13 @@ impl Worker {
         outcome
     }
 
+    pub fn set_user_paused(&self, paused: bool) {
+        let was = self.user_paused.swap(paused, Ordering::AcqRel);
+        if was && !paused {
+            self.keyframe.store(true, Ordering::Release);
+        }
+    }
+
     pub fn stop(&self) {
         self.ready.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
@@ -593,6 +645,7 @@ struct Shared {
     pick: Option<Pick>,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    user_paused: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
     audio_epoch: Arc<AtomicU64>,
@@ -654,10 +707,10 @@ impl Capturing {
         let mut fullscreen = None;
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
-                let _ = audio;
-                Box::new(camera::Camera::start(
+                let camera = camera::Camera::start(
                     id,
-                    (settings.width, settings.height),
+                    settings.native,
+                    settings.fps,
                     camera::Outputs {
                         frames: frames_send,
                         recycle: recycled,
@@ -665,7 +718,20 @@ impl Capturing {
                         pending: pending.clone(),
                         cancel: shared.stop.clone(),
                     },
-                )?)
+                )?;
+                // A capture card's own sound goes with its picture, where it has any.
+                #[cfg(target_os = "windows")]
+                let camera = {
+                    let sound = audio.filter(|_| settings.audio).and_then(|send| {
+                        device_sound::DeviceSound::start(id, send, shared.ready.clone(), shared.audio_epoch.clone())
+                            .inspect_err(|error| log::info!("go live: sharing the device without sound: {error}"))
+                            .ok()
+                    });
+                    (camera, sound)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let _ = audio;
+                Box::new(camera)
             }
             #[cfg(target_os = "windows")]
             _ => {
@@ -858,6 +924,7 @@ fn encode_loop(
     let Shared {
         stop,
         ready,
+        user_paused,
         keyframe,
         bitrate,
         audio_epoch,
@@ -991,11 +1058,12 @@ fn encode_loop(
             first_frame_deadline = None;
         }
         let previous = latest_frame.take();
+        let active = ready.load(Ordering::Acquire) && !user_paused.load(Ordering::Acquire);
         let encode = retain_screen_frame(
             &mut latest_frame,
             previous,
             frame,
-            ready.load(Ordering::Acquire),
+            active,
             keyframe.load(Ordering::Acquire),
             &capture.recycle,
         )?;
@@ -1009,9 +1077,11 @@ fn encode_loop(
             })?;
             result?;
         }
-        // Local capture remains available while alone; only secure media is encoded or queued.
-        if !ready.load(Ordering::Acquire) {
-            encoding = None;
+        // Local capture remains available while alone or paused; only unpaused secure media is encoded or queued.
+        if !active {
+            if !ready.load(Ordering::Acquire) {
+                encoding = None;
+            }
             keyframe.store(true, Ordering::Release);
             continue;
         }
@@ -1086,7 +1156,10 @@ fn encode_loop(
             preview.stats.dropped(1);
             continue;
         }
-        if !ready.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+        if !ready.load(Ordering::Acquire)
+            || user_paused.load(Ordering::Acquire)
+            || stop.load(Ordering::Acquire)
+        {
             continue;
         }
         let frame = EncodedFrame {
@@ -1609,6 +1682,38 @@ mod tests {
         assert_eq!((super_wide.width, super_wide.height), (3840, 1080));
         assert!(Settings::new(source, (1, 1), quality(720, 30), false).is_err());
         assert!(Settings::new(SourceId::Window(0), (1280, 720), quality(720, 30), false).is_err());
+    }
+
+    #[test]
+    fn user_paused_stops_encoding_and_resuming_requests_keyframe() {
+        let (recycle, _recycled) = std::sync::mpsc::sync_channel(2);
+        let mut latest = None;
+        let frame = || RawFrame {
+            width: 4,
+            height: 4,
+            stride: 4 * 4,
+            data: vec![0; 4 * 4 * 4],
+        };
+        let ready = Arc::new(AtomicBool::new(true));
+        let user_paused = Arc::new(AtomicBool::new(false));
+        let keyframe = Arc::new(AtomicBool::new(false));
+
+        let active = ready.load(Ordering::Acquire) && !user_paused.load(Ordering::Acquire);
+        assert!(retain_screen_frame(&mut latest, None, Some(frame()), active, false, &recycle).unwrap());
+
+        user_paused.store(true, Ordering::Release);
+        let prev = latest.take();
+        let active = ready.load(Ordering::Acquire) && !user_paused.load(Ordering::Acquire);
+        assert!(!retain_screen_frame(&mut latest, prev, Some(frame()), active, true, &recycle).unwrap());
+
+        // Resume requests an immediate keyframe on the retained snapshot.
+        let was = user_paused.swap(false, Ordering::AcqRel);
+        if was {
+            keyframe.store(true, Ordering::Release);
+        }
+        let prev = latest.take();
+        let active = ready.load(Ordering::Acquire) && !user_paused.load(Ordering::Acquire);
+        assert!(retain_screen_frame(&mut latest, prev, None, active, keyframe.load(Ordering::Acquire), &recycle).unwrap());
     }
 
     #[test]

@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Настройки, кеш и сохранённые данные для входа тоже удалены.",
   "the installed program couldn't be moved aside": "не удалось временно переместить установленную программу",
   "{e}; the installed program stays as {path} ({back})": "{e}. Установленная программа осталась по пути {path} ({back})",
-  "{free} free on {drive}": "На диске {drive} свободно {free}"
+  "{free} free on {drive}": "На диске {drive} свободно {free}",
+  "Back": "Назад"
 }

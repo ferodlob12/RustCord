@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "ระบบลบการตั้งค่า แคช และข้อมูลการเข้าสู่ระบบที่บันทึกไว้ด้วยแล้ว",
   "the installed program couldn't be moved aside": "ย้ายโปรแกรมที่ติดตั้งอยู่ไปไว้ที่อื่นชั่วคราวไม่ได้",
   "{e}; the installed program stays as {path} ({back})": "{e} โปรแกรมที่ติดตั้งอยู่ยังคงอยู่ที่ {path} ({back})",
-  "{free} free on {drive}": "{drive} มีพื้นที่ว่าง {free}"
+  "{free} free on {drive}": "{drive} มีพื้นที่ว่าง {free}",
+  "Back": "ย้อนกลับ"
 }

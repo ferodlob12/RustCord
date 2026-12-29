@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Pengaturan, cache, dan info login yang tersimpan juga dihapus.",
   "the installed program couldn't be moved aside": "program yang terinstal tidak bisa dipindahkan sementara",
   "{e}; the installed program stays as {path} ({back})": "{e}. Program yang terinstal tetap berada di {path} ({back})",
-  "{free} free on {drive}": "{free} tersedia di {drive}"
+  "{free} free on {drive}": "{free} tersedia di {drive}",
+  "Back": "Kembali"
 }

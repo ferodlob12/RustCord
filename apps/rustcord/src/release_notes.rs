@@ -32,22 +32,22 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.60",
-    date: (2026, 12, 26),
+    version: "0.4.63",
+    date: (2026, 12, 29),
     sections: &[
         Section {
-            kind: Kind::Improved,
+            kind: Kind::Fixed,
             changes: &[
-                ("A security update for your account.", "RustCord now sends blocks, friend requests and new DMs the way Discord's website does."),
-                ("More of RustCord in your language.", "About 600 texts that were still in English are translated, in all 30 languages."),
+                ("Call and screen share audit.", "Async voice sockets, BT.709, >4K capture, FEC, hot-plug audio, and Stage fixes."),
+                ("Real stream pause.", "Pausing Go Live now stops capture and encoding until you resume, with a status overlay."),
             ],
         },
         Section {
             kind: Kind::New,
             changes: &[
-                ("A warning before you log in.", "It says what to do if Discord suspends your account: check your email and set a new password."),
-                ("A warning at risky captchas.", "For friend requests and server joins, with a button that opens discord.com instead."),
-                ("More is on the way.", "New features come with the next release."),
+                ("All 0.4.61 features restored.", "Command palette, picture editor, OCR, backups, Quiet Mode, stats overlay, and more."),
+                ("Better call and media UX.", "Always-on-top popout, mic recovery bar, wheel zoom, image rotation, and draft icons."),
+                ("Local themes and diagnostics.", "Hot-reload CSS themes, wallpaper dimming/blur, local images, and one-click reports."),
             ],
         },
     ],

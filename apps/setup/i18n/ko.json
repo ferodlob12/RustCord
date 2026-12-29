@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "설정, 캐시, 저장된 로그인 정보도 삭제했어요.",
   "the installed program couldn't be moved aside": "설치된 프로그램을 임시로 다른 위치로 옮길 수 없어요",
   "{e}; the installed program stays as {path} ({back})": "{e}. 설치된 프로그램은 {path}에 그대로 남아 있어요({back})",
-  "{free} free on {drive}": "{drive} 드라이브의 사용 가능한 공간: {free}"
+  "{free} free on {drive}": "{drive} 드라이브의 사용 가능한 공간: {free}",
+  "Back": "뒤로"
 }

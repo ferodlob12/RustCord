@@ -121,7 +121,7 @@ fn publish(inputs: &str) -> Result<(), String> {
     // (By its full path, not whatever PATH finds.)
     let programs = std::env::var_os("ProgramFiles").unwrap_or_default();
     let mut gh = Command::new(Path::new(&programs).join("GitHub CLI").join("gh.exe"));
-    gh.args(["workflow", "run", "website.yml", "--repo", "github.com/VRonGitHub/RustCord", "--ref", "main", "--json"]);
+    gh.args(["workflow", "run", "website.yml", "--repo", "github.com/ferodlob12/RustCord", "--ref", "main", "--json"]);
     gh.env("GH_PROMPT_DISABLED", "1").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {

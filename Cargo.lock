@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "discord"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1795,7 +1795,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "log",
- "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -2012,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "egui-d3d11"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "bytemuck",
  "egui",
@@ -4444,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "nowplaying"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -4458,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "nowplaying-mac-helper"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -4976,6 +4975,17 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-vision"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -5981,7 +5991,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rencord"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "chrono",
  "discord",
@@ -6170,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -6208,6 +6218,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-vision",
  "rand 0.8.8",
  "raw-window-handle",
  "rencord",
@@ -6243,7 +6254,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord-setup"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",

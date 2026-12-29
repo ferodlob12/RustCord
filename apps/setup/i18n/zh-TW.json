@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "你的設定、快取和已儲存的登入資訊也已刪除。",
   "the installed program couldn't be moved aside": "無法暫時將已安裝的程式移到其他位置",
   "{e}; the installed program stays as {path} ({back})": "{e}。已安裝的程式仍保留在 {path}（{back}）",
-  "{free} free on {drive}": "{drive} 有 {free} 的可用空間"
+  "{free} free on {drive}": "{drive} 有 {free} 的可用空間",
+  "Back": "返回"
 }

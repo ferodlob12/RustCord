@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "Je instellingen, cache en opgeslagen aanmelding zijn ook gewist.",
   "the installed program couldn't be moved aside": "het geïnstalleerde programma kon niet tijdelijk worden verplaatst",
   "{e}; the installed program stays as {path} ({back})": "{e}. Het geïnstalleerde programma blijft op {path} staan ({back})",
-  "{free} free on {drive}": "{free} vrij op {drive}"
+  "{free} free on {drive}": "{free} vrij op {drive}",
+  "Back": "Terug"
 }

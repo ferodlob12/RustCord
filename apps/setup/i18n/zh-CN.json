@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "你的设置、缓存和已保存的登录信息也已删除。",
   "the installed program couldn't be moved aside": "无法将已安装的程序临时移到其他位置",
   "{e}; the installed program stays as {path} ({back})": "{e}。已安装的程序仍保留在 {path}（{back}）",
-  "{free} free on {drive}": "{drive} 上有 {free} 可用空间"
+  "{free} free on {drive}": "{drive} 上有 {free} 可用空间",
+  "Back": "返回"
 }

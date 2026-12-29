@@ -69,5 +69,6 @@
   "Your settings, cache and saved login were deleted too.": "También se han eliminado tus ajustes, la caché y la sesión guardada.",
   "the installed program couldn't be moved aside": "no se ha podido mover el programa instalado a una ubicación temporal",
   "{e}; the installed program stays as {path} ({back})": "{e}. El programa instalado se ha quedado en {path} ({back})",
-  "{free} free on {drive}": "{free} libres en {drive}"
+  "{free} free on {drive}": "{free} libres en {drive}",
+  "Back": "Atrás"
 }

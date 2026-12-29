@@ -158,7 +158,7 @@ impl RustCord {
             open = !ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape) || enter && i.key_pressed(egui::Key::Enter));
             let frame = egui::Frame::none().fill(t.surface_high.to_opaque()).inner_margin(Margin::same(MARGIN));
             let content = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                crate::ui::scroll::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     match window.ui(ui, &t) {
                         Some(Click::Close) => open = false,

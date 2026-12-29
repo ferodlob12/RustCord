@@ -812,6 +812,7 @@ pub(crate) async fn run_stream(
                 if decoder.is_some() && now >= next_receive_stats {
                     let outcomes = receivers.take_stats();
                     let late = playout.take_late();
+                    stats.late(late);
                     // Why pictures went missing, when any did: lost packets, repairs that
                     // came too late, pictures refused until a keyframe, late decodes.
                     if outcomes.incomplete + outcomes.refused + outcomes.lost_packets + late > 0 {
@@ -863,7 +864,7 @@ pub(crate) async fn run_stream(
                 if let Some(shared) = &mut share_audio
                     && let Some(video) = video.as_mut()
                     && let Some(source) = video.audio.as_mut()
-                    && let Some(frame) = shared.next(source, video.audio_epoch.load(Ordering::Acquire), secure && video.ready.load(Ordering::Acquire), Instant::now())
+                    && let Some(frame) = shared.next(source, video.audio_epoch.load(Ordering::Acquire), secure && video.ready.load(Ordering::Acquire) && !video.user_paused.load(Ordering::Acquire), Instant::now())
                 {
                     if !shared.speaking {
                         shared.encoder.reset_state().map_err(|_| "Stream audio encoder reset failed")?;
@@ -907,7 +908,7 @@ pub(crate) async fn run_stream(
                 if frame.data.len() > 2 * 1024 * 1024 {
                     return Err("Encoded stream frame exceeds the sharing limit");
                 }
-                let secure = announced && dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering && video.as_ref().is_some_and(|video| video.ready.load(Ordering::Acquire));
+                let secure = announced && dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering && video.as_ref().is_some_and(|video| video.ready.load(Ordering::Acquire) && !video.user_paused.load(Ordering::Acquire));
                 if !secure {
                     stats.dropped(1);
                     awaiting_keyframe = true;
